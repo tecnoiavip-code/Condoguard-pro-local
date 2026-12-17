@@ -1,6 +1,6 @@
 [package]
 name = "portalguard-local"
-version = "2.1.0"
+version = "2.1.1"
 description = "PortalGuard Local - Instalável"
 authors = ["PortalGuard"]
 edition = "2021"

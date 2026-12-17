@@ -6,11 +6,13 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { LogIn, LogOut, Camera, Upload, X, Plus, Pencil, Trash2, Search, Download, ShieldBan, ShieldCheck, Ban, AlertTriangle, FileSpreadsheet, ScanFace, ChevronDown } from 'lucide-react';
+import { LogIn, LogOut, Camera, Upload, X, Plus, Pencil, Trash2, Search, Download, ShieldBan, ShieldCheck, Ban, AlertTriangle, FileSpreadsheet, ScanFace, ChevronDown, MapPin } from 'lucide-react';
 import { DeviceFaceCapture } from '@/components/DeviceFaceCapture';
+import CondominiumMapDialog from '@/components/CondominiumMapDialog';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { AccessEntry, Resident, Device } from '@/types';
 import { formatCPF, formatPlate, getStayAlert } from '@/lib/utils';
+import { getStreetFromApartment } from '@/lib/condominium-map';
 import { compressToDataUrl } from '@/lib/image-utils';
 import { useAccessEntries } from '@/hooks/useAccessEntries';
 import { useResidents } from '@/hooks/useResidents';
@@ -97,6 +99,7 @@ export const NewRegistry = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [showDeviceFacialDialog, setShowDeviceFacialDialog] = useState(false);
+  const [showMapDialog, setShowMapDialog] = useState(false);
   const facialDevices = devices.filter(d => d.type === 'facial_recognition');
 
   useEffect(() => {
@@ -225,6 +228,8 @@ export const NewRegistry = () => {
   const totalPagesAll = Math.ceil(filteredAllEntries.length / itemsPerPageTable);
   const paginatedAllEntries = filteredAllEntries.slice((currentPageAll - 1) * itemsPerPageTable, currentPageAll * itemsPerPageTable);
   const filteredResidents = residents.filter(r => (r.personType ?? 'morador') === 'morador').filter(r => r.name.toLowerCase().includes(visitedLocationSearch.toLowerCase()) || r.apartment.toLowerCase().includes(visitedLocationSearch.toLowerCase()));
+  const selectedResident = residents.find(r => r.id === formData.residentId);
+  const selectedStreet = getStreetFromApartment(selectedResident?.apartment);
   
   const handleVisitedLocationSelect = (residentId: string, residentName: string, apartment: string) => {
     setVisitedLocationSearch(`${residentName} - ${apartment}`);
@@ -971,10 +976,29 @@ export const NewRegistry = () => {
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div className="space-y-2 relative md:col-span-1">
                   <Label htmlFor="residentId">Visitando *</Label>
-                  <Input id="vl_field" name="vl_field" value={visitedLocationSearch} autoComplete="one-time-code" readOnly onFocus={e => { e.currentTarget.removeAttribute('readOnly'); setShowResidentSuggestions(visitedLocationSearch.length > 0); }} onChange={e => {
+                  <div className="relative">
+                    <Input id="vl_field" name="vl_field" className="pr-10" value={visitedLocationSearch} autoComplete="one-time-code" readOnly onFocus={e => { e.currentTarget.removeAttribute('readOnly'); setShowResidentSuggestions(visitedLocationSearch.length > 0); }} onChange={e => {
                 setVisitedLocationSearch(e.target.value);
                 setShowResidentSuggestions(e.target.value.length > 0);
               }} placeholder="Morador ou apt" required />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="absolute right-1 top-1/2 h-7 w-7 -translate-y-1/2 text-muted-foreground hover:text-primary"
+                      onClick={() => setShowMapDialog(true)}
+                      title="Ver mapa do condomínio"
+                      aria-label="Ver mapa do condomínio"
+                    >
+                      <MapPin className="h-4 w-4" />
+                    </Button>
+                  </div>
+                  {selectedResident && (
+                    <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                      <MapPin className="h-3 w-3 shrink-0" />
+                      {selectedStreet?.label || 'Rua não identificada no mapa'}
+                    </p>
+                  )}
                   {showResidentSuggestions && filteredResidents.length > 0 && <div className="absolute z-50 w-full mt-1 bg-background border rounded-md shadow-lg max-h-40 overflow-y-auto">
                       {filteredResidents.slice(0, 5).map(resident => <button key={resident.id} type="button" className="w-full text-left px-3 py-1.5 hover:bg-accent transition-colors text-sm" onClick={() => handleVisitedLocationSelect(resident.id, resident.name, resident.apartment)}>
                           <span className="font-medium">{resident.name}</span>
@@ -1234,5 +1258,12 @@ export const NewRegistry = () => {
           />
         </DialogContent>
       </Dialog>
+
+      <CondominiumMapDialog
+        open={showMapDialog}
+        onOpenChange={setShowMapDialog}
+        apartment={selectedResident?.apartment}
+        residentName={selectedResident?.name}
+      />
     </div>;
 };
