@@ -10,9 +10,6 @@ import { Devices } from './Devices';
 import { Logs } from './Logs';
 import { Settings } from './Settings';
 import { Reports } from './Reports';
-import StaffChat from './StaffChat';
-import StaffAuthorizations from './StaffAuthorizations';
-import StaffAnnouncements from './StaffAnnouncements';
 
 
 const Index = () => {
@@ -27,9 +24,6 @@ const Index = () => {
       case 'mail': return <MailManagement />;
       case 'mail-logs': return <MailLogs />;
       
-      case 'staff-chat': return <StaffChat />;
-      case 'authorizations': return <StaffAuthorizations />;
-      case 'announcements': return <StaffAnnouncements />;
       case 'devices': return <Devices />;
       case 'logs': return <Logs />;
       case 'reports': return <Reports />;

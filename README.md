@@ -17,7 +17,6 @@ uma fachada de compatibilidade.
 - 💾 **Backup/Restore** — Exportação e importação (CSV/JSON do banco)
 - 🌓 **Dark Mode** — Tema claro/escuro
 - 🔍 **Busca Avançada** — Filtros em todas as páginas
-- 🎯 **QR Code** — Geração de QR Code para visitantes
 - 🔐 **Autenticação Multi-usuário** — Login seguro para porteiros/administradores
 - 📡 **Realtime** — Atualização instantânea via SSE (Server-Sent Events)
 

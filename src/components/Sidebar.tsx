@@ -1,5 +1,5 @@
 import { cn } from '@/lib/utils';
-import { LayoutDashboard, Users, FileText, Mail, ScrollText, Settings, ClipboardList, MessageSquare, Shield, MailSearch, Megaphone, Sparkles, ArrowRight, Phone } from 'lucide-react';
+import { LayoutDashboard, Users, FileText, Mail, ScrollText, Settings, ClipboardList, MailSearch, Sparkles, ArrowRight, Phone } from 'lucide-react';
 
 interface SidebarProps {
   activeSection: string;
@@ -14,15 +14,12 @@ const navItems = [
   { id: 'mail', label: 'Correspondências', icon: Mail, group: 'Cadastros' },
   { id: 'mail-logs', label: 'Log Correspondências', icon: MailSearch, group: 'Cadastros' },
   
-  { id: 'staff-chat', label: 'Chat Moradores', icon: MessageSquare, group: 'Comunicação' },
-  { id: 'authorizations', label: 'Autorizações', icon: Shield, group: 'Comunicação' },
-  { id: 'announcements', label: 'Comunicados', icon: Megaphone, group: 'Comunicação' },
   { id: 'reports', label: 'Plantão & Ocorrências', icon: ClipboardList, group: 'Operações' },
   { id: 'logs', label: 'Logs de Acesso', icon: ScrollText, group: 'Sistema' },
   { id: 'settings', label: 'Configurações', icon: Settings, group: 'Sistema' },
 ];
 
-const groups = ['Principal', 'Cadastros', 'Comunicação', 'Operações', 'Sistema'];
+const groups = ['Principal', 'Cadastros', 'Operações', 'Sistema'];
 
 export const Sidebar = ({ activeSection, onSectionChange, isOpen }: SidebarProps) => {
 
