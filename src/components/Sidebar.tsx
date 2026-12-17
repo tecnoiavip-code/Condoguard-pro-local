@@ -1,5 +1,5 @@
 import { cn } from '@/lib/utils';
-import { LayoutDashboard, Users, FileText, Mail, ScrollText, Settings, ClipboardList, MessageSquare, Shield, MailSearch, Megaphone, Sparkles, ArrowRight } from 'lucide-react';
+import { LayoutDashboard, Users, FileText, Mail, ScrollText, Settings, ClipboardList, MessageSquare, Shield, MailSearch, Megaphone, Sparkles, ArrowRight, Phone } from 'lucide-react';
 
 interface SidebarProps {
   activeSection: string;
@@ -67,29 +67,38 @@ export const Sidebar = ({ activeSection, onSectionChange, isOpen }: SidebarProps
             </nav>
           </div>
         ))}
-      </div>
-      
-      <div className="shrink-0 border-t border-border p-4 space-y-2 bg-muted/30">
-        <a
-          href="/apresentacao"
-          className="group mb-2 flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary"
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-          <span className="flex-1">Conheça o PortalGuard</span>
-          <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
-        </a>
-        <div className="text-xs text-muted-foreground space-y-1">
-          <p className="font-semibold text-foreground">© {new Date().getFullYear()} PortalGuard</p>
-          <p>Todos os direitos reservados</p>
-          <div className="flex flex-wrap gap-2 pt-2">
-            <a href="#" className="hover:text-primary transition-colors">Política de Privacidade</a>
-            <span>•</span>
-            <a href="#" className="hover:text-primary transition-colors">Termos de Uso</a>
-          </div>
-          <div className="pt-2 space-y-1">
-            <p className="font-semibold text-foreground">Suporte:</p>
-            <p>tecno.iavip@gmail.com</p>
-            <p>(11) 97694-9949</p>
+
+        <div className="mt-2 border-t border-border/60 pt-4 space-y-3 text-xs text-muted-foreground">
+          <a
+            href="/apresentacao"
+            className="group flex items-center gap-2 rounded-lg px-2 py-1.5 font-medium transition-colors hover:bg-primary/10 hover:text-primary"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span className="flex-1">Conheça o PortalGuard</span>
+            <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+          </a>
+          <div className="space-y-1.5 px-2">
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span className="font-medium text-foreground">© {new Date().getFullYear()} PortalGuard</span>
+              <span className="text-muted-foreground/50">•</span>
+              <span>Todos os direitos reservados</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <a href="#" className="transition-colors hover:text-primary">Política de Privacidade</a>
+              <span className="text-muted-foreground/50">•</span>
+              <a href="#" className="transition-colors hover:text-primary">Termos de Uso</a>
+            </div>
+            <div className="pt-2 space-y-1">
+              <p className="font-medium text-foreground/80">Suporte</p>
+              <a href="mailto:tecno.iavip@gmail.com" className="flex items-center gap-1.5 transition-colors hover:text-primary">
+                <Mail className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">tecno.iavip@gmail.com</span>
+              </a>
+              <a href="tel:+5511976949949" className="flex items-center gap-1.5 transition-colors hover:text-primary">
+                <Phone className="h-3.5 w-3.5 shrink-0" />
+                <span>(11) 97694-9949</span>
+              </a>
+            </div>
           </div>
         </div>
       </div>
