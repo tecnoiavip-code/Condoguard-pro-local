@@ -1195,5 +1195,162 @@ describe('integração do backend local', () => {
     const exited = await api('/api/table/access_entries?select=*&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'it_dup_visitor' }])));
     expect(exited.data[0].exit_time).toBeTruthy();
   });
+
+  it('API genérica valida identificadores, filtros e exige filtro em PATCH/DELETE', async () => {
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+    const badJson = await fetch(`${base}/api/table/residents?filters=${encodeURIComponent('{quebrado')}`, { headers });
+    expect(badJson.status).toBe(400);
+    const badCol = await fetch(`${base}/api/table/residents?filters=${encodeURIComponent(JSON.stringify([{ col: 'nao_existe', op: 'eq', value: 'x' }]))}`, { headers });
+    expect(badCol.status).toBe(400);
+    const badOr = await fetch(`${base}/api/table/residents?or=${encodeURIComponent('name.ilike.%x%,nao_existe.eq.1')}`, { headers });
+    expect(badOr.status).toBe(400);
+    const badSelect = await fetch(`${base}/api/table/residents?select=id,nao_existe`, { headers });
+    expect(badSelect.status).toBe(400);
+    const badOrder = await fetch(`${base}/api/table/residents?order=nao_existe`, { headers });
+    expect(badOrder.status).toBe(400);
+
+    const missingFilterPatch = await fetch(`${base}/api/table/residents`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ set: { phone: '000' } }),
+    });
+    expect(missingFilterPatch.status).toBe(400);
+    const missingFilterDelete = await fetch(`${base}/api/table/residents`, {
+      method: 'DELETE',
+      headers,
+      body: JSON.stringify({ filters: [] }),
+    });
+    expect(missingFilterDelete.status).toBe(400);
+    const invalidOpDelete = await fetch(`${base}/api/table/residents`, {
+      method: 'DELETE',
+      headers,
+      body: JSON.stringify({ filters: [{ col: 'id', op: 'drop', value: 'x' }] }),
+    });
+    expect(invalidOpDelete.status).toBe(400);
+
+    const still = await api('/api/table/residents?select=id&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'it_res_001' }])));
+    expect(still.data).toHaveLength(1);
+
+    const badConflict = await fetch(`${base}/api/table/residents/upsert`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ rows: [{ id: 'it_bad_conflict', name: 'X', apartment: '1' }], onConflict: 'id; DROP TABLE residents' }),
+    });
+    expect(badConflict.status).toBe(400);
+
+    // Upsert é transacional: linha inválida no lote desfaz as anteriores.
+    const badBatch = await fetch(`${base}/api/table/residents/upsert`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        rows: [
+          { id: 'it_tx_rollback', name: 'Transacao', apartment: '701' },
+          { name: 'Sem Id', apartment: '702' },
+        ],
+        onConflict: 'id',
+      }),
+    });
+    expect(badBatch.status).toBe(400);
+    const rolled = await api('/api/table/residents?select=id&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'it_tx_rollback' }])));
+    expect(rolled.data).toHaveLength(0);
+  });
+
+  it('restauração de backup é transacional e ignora perfis/papéis órfãos', async () => {
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+    const bad = await fetch(`${base}/api/rpc/restore_backup`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        args: {
+          tables: [
+            {
+              table: 'residents',
+              rows: [
+                { id: 'it_restore_ok', name: 'Restaurado Transacao', apartment: '710' },
+                { id: 'it_restore_conflict', name: 'Conflito CPF', apartment: '711', cpf: '12345678901' },
+              ],
+            },
+            { table: 'profiles', rows: [{ id: 'usuario_inexistente', full_name: 'Fantasma' }] },
+            { table: 'user_roles', rows: [{ id: 'role_fantasma', user_id: 'usuario_inexistente', role: 'admin' }] },
+          ],
+        },
+      }),
+    });
+    expect(bad.status).toBe(400);
+    const badBody = await bad.json();
+    expect(badBody.error).toBeTruthy();
+    expect(badBody.data.snapshot).toBeTruthy();
+    expect(fs.existsSync(path.join(tmpDir, 'backups', badBody.data.snapshot))).toBe(true);
+
+    const rolled = await api('/api/table/residents?select=id&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'it_restore_ok' }])));
+    expect(rolled.data).toHaveLength(0);
+
+    const ok = await fetch(`${base}/api/rpc/restore_backup`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        args: {
+          tables: [
+            { table: 'profiles', rows: [{ id: 'usuario_fantasma_2', full_name: 'Fantasma 2' }] },
+            { table: 'user_roles', rows: [{ id: 'role_fantasma_2', user_id: 'usuario_fantasma_2', role: 'admin' }] },
+            { table: 'residents', rows: [{ id: 'it_restore_ok', name: 'Restaurado OK', apartment: '710' }] },
+          ],
+        },
+      }),
+    });
+    expect(ok.status).toBe(200);
+    const okBody = await ok.json();
+    expect(okBody.error).toBeNull();
+    expect(okBody.data.totalOk).toBe(1);
+    expect(okBody.data.results.map((r: any) => r.table)).toEqual(['residents']);
+    expect(okBody.data.snapshot).toBeTruthy();
+
+    const persisted = await api('/api/table/residents?select=*&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'it_restore_ok' }])));
+    expect(persisted.data).toHaveLength(1);
+    expect(persisted.data[0].name).toBe('Restaurado OK');
+    const orphanProfiles = await api('/api/table/profiles?select=id&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'usuario_fantasma_2' }])));
+    expect(orphanProfiles.data).toHaveLength(0);
+    const orphanRoles = await api('/api/table/user_roles?select=id&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'role_fantasma_2' }])));
+    expect(orphanRoles.data).toHaveLength(0);
+  });
+
+  it('dispositivo reativado não recebe comandos pendentes e comando novo é recusado enquanto inativo', async () => {
+    const deviceId = 'cid-reactivate-1';
+    const created = await api('/api/table/devices', {
+      method: 'POST',
+      body: JSON.stringify({
+        row: {
+          id: 'it_dev_react',
+          name: 'Leitor Reativacao',
+          type: 'facial_recognition',
+          location: 'Teste',
+          status: 'online',
+          ip_address: '127.0.0.11',
+          serial_number: deviceId,
+          is_active: true,
+        },
+      }),
+    });
+    expect(created.error).toBeNull();
+
+    await api('/api/table/devices', {
+      method: 'PATCH',
+      body: JSON.stringify({ set: { is_active: false }, filters: [{ col: 'id', op: 'eq', value: 'it_dev_react' }] }),
+    });
+    const blocked = await fetch(`${base}/api/device-commands`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ device_id: deviceId, endpoint: 'load_objects', body: {} }),
+    });
+    expect(blocked.status).toBe(409);
+
+    await api('/api/table/devices', {
+      method: 'PATCH',
+      body: JSON.stringify({ set: { is_active: true }, filters: [{ col: 'id', op: 'eq', value: 'it_dev_react' }] }),
+    });
+    const poll = await fetch(webhookUrl('', `deviceId=${deviceId}`));
+    expect(poll.status).toBe(200);
+    expect((await poll.text()).trim()).toBe('');
+  });
 });
 

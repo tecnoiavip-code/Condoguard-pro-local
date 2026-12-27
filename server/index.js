@@ -406,17 +406,36 @@ app.post('/api/auth/update-user', authMiddleware, (req, res) => {
 });
 
 // ---------- Filter / OR parsing ----------
-function parseOrExpression(expr, params) {
+function invalidInput(message) {
+  const err = new Error(message);
+  err.statusCode = 400;
+  return err;
+}
+
+function assertColumn(table, col) {
+  if (typeof col !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(col) || !tableColumns(table).has(col)) {
+    throw invalidInput(`Coluna inválida para ${table}: ${col}`);
+  }
+  return col;
+}
+
+const FILTER_OPS = new Set(['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'is', 'in', 'like', 'ilike']);
+
+function parseOrExpression(expr, params, table) {
   const conditions = [];
-  const clauses = splitTopLevel(expr.replace(/^and\s*\(/i, '').replace(/\)$/, ''));
+  const normalized = String(expr).trim().replace(/^and\s*\(/i, '').replace(/\)$/, '');
+  const clauses = splitTopLevel(normalized);
   for (const clause of clauses) {
     const trimmed = clause.trim();
     if (!trimmed) continue;
     const m = trimmed.match(/^([\w.]+)\.(eq|neq|gt|gte|lt|lte|is|in|like|ilike)\.(.*)$/);
-    if (!m) continue;
+    if (!m) throw invalidInput(`Filtro OR inválido: ${trimmed}`);
     const [, col, op, rawVal] = m;
+    assertColumn(table, col);
     if (op === 'in') {
+      if (!rawVal.startsWith('(') || !rawVal.endsWith(')')) throw invalidInput(`Filtro OR inválido: ${trimmed}`);
       const vals = rawVal.slice(1, -1).split(',').map(v => v.trim());
+      if (vals.length === 0) throw invalidInput(`Filtro OR inválido: ${trimmed}`);
       const placeholders = vals.map(() => '?').join(',');
       conditions.push(`\`${col}\` IN (${placeholders})`);
       params.push(...vals);
@@ -430,10 +449,11 @@ function parseOrExpression(expr, params) {
       params.push(rawVal.replace(/[*]/g, '%'));
     } else {
       const opMap = { eq: '=', neq: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=' };
-      conditions.push(`\`${col}\` ${opMap[op] || op} ?`);
+      conditions.push(`\`${col}\` ${opMap[op]} ?`);
       params.push(rawVal);
     }
   }
+  if (conditions.length === 0) throw invalidInput('Filtro OR inválido');
   return conditions;
 }
 
@@ -450,10 +470,17 @@ function splitTopLevel(str) {
   return parts;
 }
 
-function buildWhere(filters, orExpr, params) {
+function buildWhere(filters, orExpr, params, table) {
+  if (filters !== undefined && filters !== null && !Array.isArray(filters)) {
+    throw invalidInput('Filtros inválidos: esperado uma lista');
+  }
   const conditions = [];
   for (const f of filters || []) {
-    const { col, op, value, not } = f;
+    if (!f || typeof f !== 'object' || Array.isArray(f)) throw invalidInput('Filtro inválido');
+    const { col, value, not } = f;
+    const op = String(f.op || '');
+    assertColumn(table, col);
+    if (!FILTER_OPS.has(op)) throw invalidInput(`Operador de filtro inválido: ${op}`);
     const prefix = not ? 'NOT ' : '';
     switch (op) {
       case 'eq': conditions.push(`(${prefix}\`${col}\` = ?)`); params.push(value); break;
@@ -482,10 +509,11 @@ function buildWhere(filters, orExpr, params) {
         conditions.push(`(${prefix}\`${col}\` LIKE ?)`);
         params.push(value);
         break;
-      default: break;
     }
   }
-  if (orExpr) conditions.push(`(${parseOrExpression(orExpr, params).join(' OR ')})`);
+  if (orExpr !== undefined && orExpr !== null && String(orExpr).trim() !== '') {
+    conditions.push(`(${parseOrExpression(orExpr, params, table).join(' OR ')})`);
+  }
   return conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
 }
 
@@ -493,22 +521,42 @@ function buildWhere(filters, orExpr, params) {
 app.get('/api/table/:table', authMiddleware, (req, res) => {
   const { table } = req.params;
   if (!KNOWN_TABLES.has(table)) return res.status(400).json({ data: null, error: { message: `Unknown table: ${table}` } });
-  const selectRaw = typeof req.query.select === 'string' ? req.query.select : '*';
-  const requestedCols = selectRaw === '*' ? [] : selectRaw.split(',').map(c => c.trim()).filter(Boolean);
-  const selectCols = selectRaw === '*' ? '*' : requestedCols.filter(c => invalidateIfColumnMissing(table, requestedCols).has(c));
-  const filters = req.query.filters ? JSON.parse(req.query.filters) : [];
-  const orExpr = typeof req.query.or === 'string' ? req.query.or : null;
-  const orderCol = typeof req.query.order === 'string' && tableColumns(table).has(req.query.order) ? req.query.order : null;
-  const ascending = req.query.ascending !== 'false';
-  const limit = req.query.limit ? parseInt(String(req.query.limit), 10) : null;
-  const offset = req.query.offset ? parseInt(String(req.query.offset), 10) : 0;
-  const countExact = req.query.count === 'exact';
-  const headOnly = req.query.head === 'true';
-
-  const params = [];
-  const where = buildWhere(filters, orExpr, params);
-
   try {
+    const selectRaw = typeof req.query.select === 'string' ? req.query.select : '*';
+    let selectCols = '*';
+    if (selectRaw !== '*') {
+      const requestedCols = selectRaw.split(',').map(c => c.trim()).filter(Boolean);
+      const cols = invalidateIfColumnMissing(table, requestedCols);
+      for (const c of requestedCols) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(c) || !cols.has(c)) {
+          throw invalidInput(`Coluna inválida para ${table}: ${c}`);
+        }
+      }
+      selectCols = requestedCols;
+    }
+    let filters = [];
+    if (req.query.filters) {
+      try {
+        filters = JSON.parse(String(req.query.filters));
+      } catch {
+        throw invalidInput('Filtros inválidos');
+      }
+      if (!Array.isArray(filters)) throw invalidInput('Filtros inválidos');
+    }
+    const orExpr = typeof req.query.or === 'string' ? req.query.or : null;
+    let orderCol = null;
+    if (req.query.order !== undefined && String(req.query.order) !== '') {
+      orderCol = assertColumn(table, String(req.query.order));
+    }
+    const ascending = req.query.ascending !== 'false';
+    const limit = req.query.limit ? parseInt(String(req.query.limit), 10) : null;
+    const offset = req.query.offset ? parseInt(String(req.query.offset), 10) : 0;
+    const countExact = req.query.count === 'exact';
+    const headOnly = req.query.head === 'true';
+
+    const params = [];
+    const where = buildWhere(filters, orExpr, params, table);
+
     let count = null;
     if (countExact) {
       const countRow = db.prepare(`SELECT COUNT(*) AS c FROM \`${table}\`${where}`).get(...params);
@@ -526,7 +574,7 @@ app.get('/api/table/:table', authMiddleware, (req, res) => {
     const data = rows.map(r => project(sanitizeRead(table, r), selectCols));
     res.json({ data, count, error: null });
   } catch (e) {
-    res.status(500).json({ data: null, error: { message: e.message } });
+    res.status(e.statusCode || 500).json({ data: null, error: { message: e.message } });
   }
 });
 
@@ -587,8 +635,11 @@ app.patch('/api/table/:table', authMiddleware, (req, res) => {
   if (Object.keys(setRow).length === 0) return res.json({ data: [], error: null });
 
   const params = [];
-  const where = buildWhere(filters || [], or || null, params);
   try {
+    const where = buildWhere(filters || [], or || null, params, table);
+    if (!where) {
+      return res.status(400).json({ data: null, error: { message: 'Filtro obrigatório para atualizar registros' } });
+    }
     const oldRows = db.prepare(`SELECT * FROM \`${table}\`${where}`).all(...params);
     const setCols = Object.keys(setRow);
     const setSql = setCols.map(c => `\`${c}\` = ?`).join(', ');
@@ -600,7 +651,7 @@ app.patch('/api/table/:table', authMiddleware, (req, res) => {
     if (table === 'devices') afterDevicesChanged(mapped);
     res.json({ data: mapped, error: null });
   } catch (e) {
-    res.status(400).json({ data: null, error: { message: e.message } });
+    res.status(e.statusCode || 400).json({ data: null, error: { message: e.message } });
   }
 });
 
@@ -610,8 +661,11 @@ app.delete('/api/table/:table', authMiddleware, (req, res) => {
   if (WRITE_PROTECTED_TABLES.has(table)) return res.status(403).json({ data: null, error: { message: 'Escrita bloqueada: use a rota dedicada do servidor' } });
   const { filters, or } = req.body || {};
   const params = [];
-  const where = buildWhere(filters || [], or || null, params);
   try {
+    const where = buildWhere(filters || [], or || null, params, table);
+    if (!where) {
+      return res.status(400).json({ data: null, error: { message: 'Filtro obrigatório para excluir registros' } });
+    }
     const oldRows = db.prepare(`SELECT * FROM \`${table}\`${where}`).all(...params);
     db.prepare(`DELETE FROM \`${table}\`${where}`).run(...params);
     oldRows.forEach(r => notifyRealtime(table, 'DELETE', null, sanitizeRead(table, r)));
@@ -624,7 +678,7 @@ app.delete('/api/table/:table', authMiddleware, (req, res) => {
     }
     res.json({ data: null, error: null });
   } catch (e) {
-    res.status(400).json({ data: null, error: { message: e.message } });
+    res.status(e.statusCode || 400).json({ data: null, error: { message: e.message } });
   }
 });
 
@@ -635,11 +689,20 @@ app.post('/api/table/:table/upsert', authMiddleware, (req, res) => {
   const { rows, onConflict } = req.body || {};
   const conflictKey = onConflict || 'id';
   if (!Array.isArray(rows)) return res.status(400).json({ data: null, error: { message: 'rows must be an array' } });
+  try {
+    assertColumn(table, conflictKey);
+  } catch (e) {
+    return res.status(e.statusCode || 400).json({ data: null, error: { message: e.message } });
+  }
   const inserted = [];
-  const errors = [];
-  const selectStmt = db.prepare(`SELECT * FROM \`${table}\` WHERE \`${conflictKey}\` = ?`);
-  for (const raw of rows) {
-    try {
+  const notifications = [];
+  let transactionOpen = false;
+  try {
+    const selectStmt = db.prepare(`SELECT * FROM \`${table}\` WHERE \`${conflictKey}\` = ?`);
+    db.exec('BEGIN IMMEDIATE');
+    transactionOpen = true;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Linha inválida no upsert');
       const rawRow = sanitizeWrite(table, raw);
       const keyValue = rawRow[conflictKey];
       if (keyValue === undefined || keyValue === null) throw new Error(`Missing conflict key value: ${conflictKey}`);
@@ -656,16 +719,23 @@ app.post('/api/table/:table/upsert', authMiddleware, (req, res) => {
         : `INSERT OR IGNORE INTO \`${table}\` (${quotedCols}) VALUES (${placeholders})`;
       db.prepare(insertSql).run(...cols.map(c => row[c]));
       const result = selectStmt.get(keyValue);
-      notifyRealtime(table, existing ? 'UPDATE' : 'INSERT', sanitizeRead(table, result), existing ? sanitizeRead(table, existing) : null);
+      notifications.push({ existing, result });
       inserted.push(result);
-    } catch (e) {
-      errors.push(e.message);
     }
+    db.exec('COMMIT');
+    transactionOpen = false;
+  } catch (e) {
+    if (transactionOpen) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    }
+    return res.status(400).json({ data: [], error: { message: e.message } });
+  }
+  for (const { existing, result } of notifications) {
+    notifyRealtime(table, existing ? 'UPDATE' : 'INSERT', sanitizeRead(table, result), existing ? sanitizeRead(table, existing) : null);
   }
   if (table === 'access_entries') scheduleFaceIndexRefresh();
   if (table === 'devices') afterDevicesChanged(inserted);
-  const error = errors.length > 0 ? { message: errors.join('; ') } : null;
-  res.status(error ? 400 : 200).json({ data: inserted.map(r => sanitizeRead(table, r)), error });
+  res.status(200).json({ data: inserted.map(r => sanitizeRead(table, r)), error: null });
 });
 
 // ---------- Device command queue (server-authoritative) ----------
@@ -755,6 +825,103 @@ app.get('/api/device-commands/:id', authMiddleware, (req, res) => {
   res.json({ data: { ...row, result }, error: null });
 });
 
+// ---------- Restauração transacional de backup ----------
+const RESTORE_ORDER = [
+  'profiles', 'user_roles', 'residents', 'vehicles', 'devices', 'controlid_config',
+  'portaria_equipment', 'vapid_keys', 'push_subscriptions', 'shifts', 'shift_equipment_checks',
+  'incidents', 'blocked_visitors', 'access_entries', 'mails', 'notifications',
+];
+const RESTORE_ALLOWED_TABLES = new Set(
+  RESTORE_ORDER.filter((table) => KNOWN_TABLES.has(table) && !WRITE_PROTECTED_TABLES.has(table))
+);
+
+function restoreBackupTables(tables) {
+  if (!Array.isArray(tables)) throw invalidInput('Formato de restauração inválido');
+  const orderIndex = new Map(RESTORE_ORDER.map((table, index) => [table, index]));
+  const localUserIds = new Set(db.prepare('SELECT id FROM users').all().map((row) => row.id));
+  const prepared = [];
+  const seen = new Set();
+  for (const entry of tables) {
+    if (!entry || typeof entry !== 'object') throw invalidInput('Tabela de restauração inválida');
+    const table = entry.table;
+    if (!RESTORE_ALLOWED_TABLES.has(table)) throw invalidInput(`Tabela não permitida na restauração: ${table}`);
+    if (seen.has(table)) throw invalidInput(`Tabela repetida na restauração: ${table}`);
+    seen.add(table);
+    if (!Array.isArray(entry.rows)) throw invalidInput(`Linhas inválidas para ${table}`);
+    let rows = entry.rows.map((raw) => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw invalidInput(`Linha inválida em ${table}`);
+      const sanitized = sanitizeWrite(table, fillDefaults(table, raw));
+      if (!sanitized.id) sanitized.id = genId();
+      return sanitized;
+    });
+    // Nunca restaura perfil/papel órfão: o usuário precisa existir localmente.
+    if (table === 'profiles') {
+      rows = rows.filter((row) => row.id && localUserIds.has(row.id));
+    } else if (table === 'user_roles') {
+      rows = rows.filter((row) => row.user_id && localUserIds.has(row.user_id));
+    }
+    if (rows.length === 0) continue;
+    prepared.push({ table, rows });
+  }
+  prepared.sort((a, b) => orderIndex.get(a.table) - orderIndex.get(b.table));
+  const tablesWithRows = prepared.filter((entry) => entry.rows.length > 0);
+  if (tablesWithRows.length === 0) {
+    return { results: [], totalOk: 0, totalFail: 0, snapshot: null };
+  }
+
+  // Snapshot automático antes de qualquer alteração, para permitir desfazer.
+  const backupsDir = path.join(DATA_DIR, 'backups');
+  fs.mkdirSync(backupsDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const snapshotName = `pre-restore-${stamp}-${randomBytes(3).toString('hex')}.json`;
+  const snapshot = { createdAt: now(), tables: {} };
+  for (const { table } of tablesWithRows) {
+    snapshot.tables[table] = db.prepare(`SELECT * FROM \`${table}\``).all();
+  }
+  fs.writeFileSync(path.join(backupsDir, snapshotName), JSON.stringify(snapshot), 'utf8');
+
+  const results = [];
+  let totalOk = 0;
+  let transactionOpen = false;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    transactionOpen = true;
+    for (const { table, rows } of tablesWithRows) {
+      const cols = tableColumns(table);
+      for (const row of rows) {
+        const keys = Object.keys(row).filter((key) => cols.has(key));
+        if (keys.length === 0) throw new Error(`Linha sem colunas válidas em ${table}`);
+        const quotedCols = keys.map((key) => `\`${key}\``).join(', ');
+        const placeholders = keys.map(() => '?').join(', ');
+        const updates = keys
+          .filter((key) => key !== 'id')
+          .map((key) => `\`${key}\` = excluded.\`${key}\``)
+          .join(', ');
+        const sql = updates
+          ? `INSERT INTO \`${table}\` (${quotedCols}) VALUES (${placeholders}) ON CONFLICT(\`id\`) DO UPDATE SET ${updates}`
+          : `INSERT OR IGNORE INTO \`${table}\` (${quotedCols}) VALUES (${placeholders})`;
+        db.prepare(sql).run(...keys.map((key) => row[key]));
+      }
+      results.push({ table, ok: rows.length, fail: 0 });
+      totalOk += rows.length;
+    }
+    db.exec('COMMIT');
+    transactionOpen = false;
+  } catch (e) {
+    if (transactionOpen) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    }
+    const err = invalidInput(`Falha ao restaurar dados: ${e.message}`);
+    err.snapshot = snapshotName;
+    throw err;
+  }
+
+  if (tablesWithRows.some((entry) => entry.table === 'access_entries')) scheduleFaceIndexRefresh();
+  const deviceRows = tablesWithRows.find((entry) => entry.table === 'devices')?.rows || [];
+  if (deviceRows.length > 0) afterDevicesChanged(deviceRows);
+  return { results, totalOk, totalFail: 0, snapshot: snapshotName };
+}
+
 // ---------- RPC ----------
 app.post('/api/rpc/:name', authMiddleware, (req, res) => {
   const { name } = req.params;
@@ -767,6 +934,34 @@ app.post('/api/rpc/:name', authMiddleware, (req, res) => {
       insertStmt.run(genId(), userId, args._title || 'Novo pedido', args._body || '', args._type || 'authorization', args._related_id || null, now(), 0);
     }
     return res.json({ data: null, error: null });
+  }
+  if (name === 'restore_backup') {
+    const roles = getUserRoles(req.user.id);
+    if (!roles.some((role) => STAFF_ROLE_NAMES.includes(role))) {
+      return res.status(403).json({ data: null, error: { message: 'Apenas equipe da portaria/admin pode restaurar backups' } });
+    }
+    try {
+      const result = restoreBackupTables(args.tables);
+      return res.json({ data: result, error: null });
+    } catch (e) {
+      const tables = Array.isArray(args.tables) ? args.tables : [];
+      const failed = tables.map((entry) => ({
+        table: String(entry?.table || 'desconhecida'),
+        ok: 0,
+        fail: Array.isArray(entry?.rows) ? entry.rows.length : 0,
+        error: e.message,
+      }));
+      const totalFail = failed.reduce((sum, item) => sum + item.fail, 0);
+      return res.status(e.statusCode || 400).json({
+        data: {
+          results: failed,
+          totalOk: 0,
+          totalFail,
+          snapshot: e.snapshot || null,
+        },
+        error: { message: e.message },
+      });
+    }
   }
   res.status(404).json({ data: null, error: { message: `Unknown RPC: ${name}` } });
 });

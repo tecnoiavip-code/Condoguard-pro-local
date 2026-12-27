@@ -46,7 +46,7 @@ async function request(path: string, options: RequestInit = {}): Promise<any> {
     body = null;
   }
   if (!res.ok) {
-    return { data: null, error: body?.error || { message: `Erro ${res.status}` } };
+    return { data: body?.data ?? null, error: body?.error || { message: `Erro ${res.status}` } };
   }
   return body || { data: null, error: null };
 }

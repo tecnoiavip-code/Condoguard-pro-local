@@ -415,8 +415,9 @@ export const NewRegistry = () => {
           autoRecognized: showSuggestions && suggestions.length > 0
         };
     
-    await saveEntry(entryData);
-    
+    const saved = await saveEntry(entryData);
+    if (!saved) return;
+
     // Auto-sync biometrics to all facial devices if visitor/provider has a photo
     if (formData.photo && formData.visitorDocument && facialDevices.length > 0) {
       const personInfo = {
@@ -578,7 +579,8 @@ export const NewRegistry = () => {
       exitTime: new Date().toISOString(),
     };
     
-    await saveEntry(updatedEntry);
+    const saved = await saveEntry(updatedEntry);
+    if (!saved) return;
   };
   return <div className="space-y-6 animate-in fade-in duration-500">
       <div className="flex items-center justify-between">

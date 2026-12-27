@@ -13,6 +13,8 @@ export interface RestoreResult {
   totalOk: number;
   totalFail: number;
   failedTables: RestoreTableResult[];
+  error?: string;
+  snapshot?: string | null;
 }
 
 // Mapeamento de tabelas para aliases de exportacoes antigas/versoes anteriores
@@ -146,9 +148,9 @@ export async function restoreCollections(
   rootData: Record<string, any>,
   options: RestoreOptions = {},
 ): Promise<RestoreResult> {
-  const CHUNK = options.chunkSize ?? 100;
-  const results: RestoreTableResult[] = [];
-
+  // O processamento em lote e a transacao ficam no servidor (RPC restore_backup);
+  // aqui apenas normalizamos e sanitizamos os dados para o formato local.
+  void options.chunkSize;
   options.onStatus?.('Restaurando dados no banco atual...');
 
   // Preencher IDs validos de auth.users do banco destino para evitar violacao de FK
@@ -173,6 +175,25 @@ export async function restoreCollections(
     if (dbRes) dbRes.forEach((r: any) => existingResidentIds.add(r.id));
   } catch (err) {
     console.warn('[restore] Erro ao carregar residentes locais:', err);
+  }
+
+  // Normaliza todas as colecoes antes de sanitizar, para que moradores novos do
+  // proprio backup ja sejam reconhecidos pelos registros que os referenciam.
+  const normalizedByTable: Record<string, Record<string, any>[]> = {};
+  for (const table of RESTORE_ORDER) {
+    const possibleKeys = TABLE_ALIASES[table] || [table];
+    let rawRows: any[] = [];
+    for (const key of possibleKeys) {
+      if (Array.isArray(rootData[key]) && rootData[key].length > 0) {
+        rawRows = rootData[key];
+        break;
+      }
+    }
+    if (rawRows.length === 0) continue;
+    normalizedByTable[table] = rawRows.map(r => normalizeRow(r));
+  }
+  for (const resident of normalizedByTable.residents || []) {
+    if (resident?.id) existingResidentIds.add(String(resident.id));
   }
 
   // Casamento por prefixo: PDFs exportados truncam o ID do morador (12 caracteres).
@@ -226,71 +247,55 @@ export async function restoreCollections(
     return sanitized;
   };
 
+  const tablesPayload: Array<{ table: string; rows: Record<string, any>[] }> = [];
   for (const table of RESTORE_ORDER) {
-    const possibleKeys = TABLE_ALIASES[table] || [table];
-    let rawRows: any[] = [];
+    let rows = normalizedByTable[table] || [];
+    if (rows.length === 0) continue;
 
-    for (const key of possibleKeys) {
-      if (Array.isArray(rootData[key]) && rootData[key].length > 0) {
-        rawRows = rootData[key];
-        break;
-      }
-    }
-
-    if (rawRows.length === 0) continue;
-
-    let rows = rawRows.map(r => normalizeRow(r));
-
+    // Perfis/papeis legados só são restaurados se o usuário já existir no
+    // destino; nunca criamos papéis órfãos. Backups novos não exportam essas
+    // tabelas (não há exportação de usuários/senhas).
     if (table === 'profiles') {
       rows = rows.filter(r => r.id && validUserIds.has(r.id));
     } else if (table === 'user_roles') {
       rows = rows.filter(r => r.user_id && validUserIds.has(r.user_id));
     }
-
     if (rows.length === 0) continue;
 
     rows = rows.map(r => sanitizeRow(table, r));
-
-    // Garante um id em cada linha (necessario para o upsert).
     rows = rows.map(r => (r.id ? r : { ...r, id: makeId() }));
-
-    let ok = 0, fail = 0, lastErr = '';
-
-    for (let i = 0; i < rows.length; i += CHUNK) {
-      const chunk = rows.slice(i, i + CHUNK);
-      const { error } = await supabase
-        .from(table as any)
-        .upsert(chunk, { onConflict: 'id' } as any);
-
-      if (error) {
-        for (const row of chunk) {
-          const { error: rowErr } = await supabase
-            .from(table as any)
-            .upsert(row, { onConflict: 'id' } as any);
-
-          if (rowErr) {
-            fail++;
-            lastErr = rowErr.message;
-            console.error(`[restore] ${table} erro na linha:`, rowErr.message, row);
-          } else {
-            ok++;
-            if (table === 'residents' && row.id) existingResidentIds.add(row.id);
-          }
-        }
-      } else {
-        ok += chunk.length;
-        if (table === 'residents') {
-          chunk.forEach(r => r.id && existingResidentIds.add(r.id));
-        }
-      }
-    }
-
-    results.push({ table, ok, fail, error: lastErr });
+    tablesPayload.push({ table, rows });
   }
 
-  const totalOk = results.reduce((s, r) => s + r.ok, 0);
-  const totalFail = results.reduce((s, r) => s + r.fail, 0);
-  const failedTables = results.filter(r => r.fail > 0);
+  if (tablesPayload.length === 0) {
+    return { results: [], totalOk: 0, totalFail: 0, failedTables: [] };
+  }
 
-  return { results, totalOk, totalFail, failedTables };
+  const { data, error } = await supabase.rpc('restore_backup', { tables: tablesPayload });
+  if (error) {
+    const results: RestoreTableResult[] = Array.isArray(data?.results) && data.results.length > 0
+      ? data.results
+      : tablesPayload.map(({ table, rows }) => ({ table, ok: 0, fail: rows.length, error: error.message }));
+    const totalOk = Number(data?.totalOk || 0);
+    const totalFail = Number(data?.totalFail || results.reduce((sum, item) => sum + item.fail, 0));
+    return {
+      results,
+      totalOk,
+      totalFail,
+      failedTables: results.filter(item => item.fail > 0),
+      error: error.message,
+      snapshot: data?.snapshot ?? null,
+    };
+  }
+
+  const results: RestoreTableResult[] = Array.isArray(data?.results) ? data.results : [];
+  const totalOk = Number(data?.totalOk ?? results.reduce((sum, item) => sum + item.ok, 0));
+  const totalFail = Number(data?.totalFail ?? results.reduce((sum, item) => sum + item.fail, 0));
+  return {
+    results,
+    totalOk,
+    totalFail,
+    failedTables: results.filter(item => item.fail > 0),
+    snapshot: data?.snapshot ?? null,
+  };
 }

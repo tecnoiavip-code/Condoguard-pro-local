@@ -12,6 +12,8 @@ import autoTable from 'jspdf-autotable';
 import { useState, useEffect, useMemo } from 'react';
 import { parseBackupPayload } from '@/lib/backup-import';
 import { restoreCollections } from '@/lib/restore-collections';
+import { buildBackupManifest, verifyBackupManifest, BACKUP_FORMAT_VERSION } from '@/lib/backup-manifest';
+import { version as APP_VERSION } from '../../package.json';
 import {
   csvToCollections,
   extractPdfLines,
@@ -211,7 +213,10 @@ export const Settings = () => {
     }
   };
 
-  // Todas as tabelas de dados a serem incluídas no backup completo
+  // Todas as tabelas de dados a serem incluídas no backup completo.
+  // profiles/user_roles não são exportados porque não exportamos usuários/senhas;
+  // restaurá-los sem os usuários criaria papéis órfãos. A importação legada
+  // continua aceitando essas tabelas, mas só restaura para usuários locais válidos.
   const BACKUP_TABLES = [
     'residents',
     'vehicles',
@@ -223,11 +228,9 @@ export const Settings = () => {
     'incidents',
     'notifications',
     'portaria_equipment',
-    'profiles',
     'push_subscriptions',
     'shift_equipment_checks',
     'shifts',
-    'user_roles',
     'vapid_keys',
   ] as const;
 
@@ -251,11 +254,16 @@ export const Settings = () => {
         }
       }
 
+      const generatedAt = new Date().toISOString();
+      const manifest = await buildBackupManifest(data, { appVersion: APP_VERSION, generatedAt });
       const payload = {
-        version: 3,
-        generatedAt: new Date().toISOString(),
+        version: BACKUP_FORMAT_VERSION,
+        schemaVersion: BACKUP_FORMAT_VERSION,
+        appVersion: APP_VERSION,
+        generatedAt,
         source: import.meta.env.VITE_SUPABASE_URL,
         counts,
+        manifest,
         data,
       };
 
@@ -263,7 +271,7 @@ export const Settings = () => {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `portalguard-backup-completo-${new Date().toISOString().split('T')[0]}.json`;
+      a.download = `portalguard-backup-completo-${generatedAt.split('T')[0]}.json`;
       a.click();
       URL.revokeObjectURL(url);
 
@@ -307,10 +315,22 @@ export const Settings = () => {
             rootData = parsed;
           }
 
-          const { totalOk, totalFail, failedTables } = await restoreCollections(supabase, rootData, {
+          const verification = await verifyBackupManifest(parsed);
+          if (!verification.ok) {
+            console.error('[backup] Manifesto inválido:', verification.errors);
+            toast.error(`Backup recusado: ${verification.errors[0] || 'arquivo inválido ou corrompido'}`, { duration: 10000 });
+            return;
+          }
+
+          const { totalOk, totalFail, failedTables, error } = await restoreCollections(supabase, rootData, {
             onStatus: (msg) => toast.info(msg),
           });
 
+          if (error) {
+            console.error('[restore] Restauração cancelada:', error);
+            toast.error(`Restauração cancelada (nenhum dado foi alterado): ${error}`, { duration: 10000 });
+            return;
+          }
           if (totalOk > 0) {
             toast.success(`Restauração concluída! ${totalOk} registros importados.`);
           }
@@ -437,9 +457,13 @@ export const Settings = () => {
         return;
       }
 
-      const { totalOk, totalFail, failedTables } = await restoreCollections(supabase, all, {
+      const { totalOk, totalFail, failedTables, error } = await restoreCollections(supabase, all, {
         onStatus: (msg) => toast.info(msg),
       });
+      if (error) {
+        toast.error(`Importação CSV cancelada (nenhum dado foi alterado): ${error}`, { duration: 10000 });
+        return;
+      }
 
       if (totalOk > 0) {
         toast.success(`CSV: ${totalOk} registros importados de ${recognizedFiles} arquivo(s).`);
@@ -526,9 +550,13 @@ export const Settings = () => {
         return;
       }
 
-      const { totalOk, totalFail, failedTables } = await restoreCollections(supabase, all, {
+      const { totalOk, totalFail, failedTables, error } = await restoreCollections(supabase, all, {
         onStatus: (msg) => toast.info(msg),
       });
+      if (error) {
+        toast.error(`Importação PDF cancelada (nenhum dado foi alterado): ${error}`, { duration: 10000 });
+        return;
+      }
 
       if (totalOk > 0) {
         toast.success(`PDF: ${totalOk} registros importados de ${recognizedFiles} arquivo(s).`);
