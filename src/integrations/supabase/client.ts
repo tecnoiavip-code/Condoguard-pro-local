@@ -248,10 +248,17 @@ function storageFrom(bucket: string): StorageApi {
       const params = new URLSearchParams({ bucket, path: String(path) });
       return request(`/api/storage/list?${params.toString()}`);
     },
-    async createSignedUrl(path: string) {
+    async createSignedUrl(path: string, seconds?: number) {
+      const res = await request('/api/storage/sign', {
+        method: 'POST',
+        body: JSON.stringify({ bucket, path, seconds }),
+      });
+      if (res.error) return { data: null, error: res.error };
+      const signedUrl = res.data?.signedUrl || res.data?.signedURL;
+      if (!signedUrl) return { data: null, error: { message: 'Não foi possível assinar a URL do arquivo' } };
       // `v` evita que o WebView reaproveite a imagem antiga do cache.
-      const signedUrl = `/api/storage/file?bucket=${encodeURIComponent(bucket)}&path=${encodeURIComponent(path)}&v=${Date.now()}`;
-      return { data: { signedUrl }, error: null };
+      const sep = signedUrl.includes('?') ? '&' : '?';
+      return { data: { signedUrl: `${signedUrl}${sep}v=${Date.now()}` }, error: null };
     },
     async upload(path: string, file: File | string) {
       let data: string;
@@ -278,10 +285,20 @@ let sseClient: EventSource | null = null;
 let sseAttempts = 0;
 const channels = new Map<string, Set<RealtimeListener>>();
 
+function disconnectSSE() {
+  if (sseClient) {
+    try { sseClient.close(); } catch { /* ignore */ }
+    sseClient = null;
+  }
+  sseAttempts = 0;
+}
+
 function connectSSE() {
   if (sseClient || typeof EventSource === 'undefined') return;
+  const token = getAccessToken();
+  if (!token) return;
   try {
-    const es = new EventSource(`${API_BASE}/api/realtime`);
+    const es = new EventSource(`${API_BASE}/api/realtime?token=${encodeURIComponent(token)}`);
     es.onmessage = (ev) => {
       let msg: any;
       try {
@@ -307,6 +324,9 @@ function connectSSE() {
       sseAttempts++;
       if (sseAttempts > 5) {
         es.close();
+        sseClient = null;
+      } else if (es.readyState === EventSource.CLOSED) {
+        // Token inválido/expirado: não insiste; reconecta no próximo login.
         sseClient = null;
       }
     };
@@ -375,6 +395,17 @@ export const supabase: any = {
       return request(`/api/functions/${name}`, { method: opts?.method || 'POST', body: JSON.stringify(opts?.body || {}) });
     },
   },
+  deviceCommands: {
+    queue: async (payload: Record<string, unknown>) => {
+      return request('/api/device-commands', { method: 'POST', body: JSON.stringify(payload) });
+    },
+    get: async (id: string) => {
+      return request(`/api/device-commands/${encodeURIComponent(id)}`);
+    },
+    clear: async (deviceId: string) => {
+      return request('/api/device-commands/clear', { method: 'POST', body: JSON.stringify({ device_id: deviceId }) });
+    },
+  },
   adminClear: async () => {
     return request('/api/admin/clear', { method: 'POST', body: JSON.stringify({}) });
   },
@@ -385,6 +416,7 @@ export const supabase: any = {
       const session = res.data?.session || {};
       if (!session.user && res.data?.user) session.user = res.data.user;
       setAccessToken(session.access_token);
+      disconnectSSE();
       emitAuth('SIGNED_IN', session);
       return { data: { ...res.data, session }, error: null };
     },
@@ -395,6 +427,7 @@ export const supabase: any = {
     async signOut() {
       await request('/api/auth/signout', { method: 'POST' });
       setAccessToken(null);
+      disconnectSSE();
       emitAuth('SIGNED_OUT', null);
       return { error: null };
     },

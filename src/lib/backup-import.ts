@@ -5,11 +5,10 @@ export interface ParsedBackupData {
   mails: Mail[];
   entries: AccessEntry[];
   devices: Device[];
-  authorizations: any[];
   blockedVisitors: any[];
 }
 
-const COLLECTION_KEYS = ['residents', 'mails', 'entries', 'devices', 'authorizations', 'blockedVisitors'] as const;
+const COLLECTION_KEYS = ['residents', 'mails', 'entries', 'devices', 'blockedVisitors'] as const;
 
 const isObject = (value: unknown): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -123,7 +122,6 @@ export const parseBackupPayload = (payload: unknown): ParsedBackupData => {
     mails: getCollection(root, 'mails').map((item, index) => normalizeMail(item, index)),
     entries: getCollection(root, 'entries').map((item, index) => normalizeEntry(item, index)),
     devices: getCollection(root, 'devices').map((item, index) => normalizeDevice(item, index)),
-    authorizations: getCollection(root, 'authorizations'),
     blockedVisitors: getCollection(root, 'blockedVisitors'),
   };
 };

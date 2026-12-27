@@ -3,6 +3,8 @@
 // The server address is auto-detected from the local backend (/api/network-info)
 // so devices reach this PC by its LAN IP:port; it also stays editable in the
 // generated page as a fallback.
+import { getAccessToken } from '@/integrations/supabase/client';
+
 const WEBHOOK_PATH = '/api/controlid-webhook';
 const DEFAULT_HOST = '127.0.0.1:8080';
 
@@ -17,24 +19,56 @@ export function fallbackServerHost(): string {
   return sanitizeHost(browserHost) || DEFAULT_HOST;
 }
 
-export async function resolveServerHost(): Promise<string> {
+interface ServerInfo {
+  host: string;
+  port: string;
+  webhookSecret: string;
+  deviceIds: Record<string, string>;
+}
+
+async function resolveServerInfo(): Promise<ServerInfo | null> {
   try {
-    const resp = await fetch('/api/network-info', { headers: { Accept: 'application/json' } });
-    if (resp.ok) {
-      const body = await resp.json();
-      const info = body?.data ?? body;
-      const host = typeof info?.host === 'string' ? info.host : '';
-      const port = info?.port != null ? String(info.port) : '';
-      if (host && port) return sanitizeHost(`${host}:${port}`);
+    const token = getAccessToken();
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await fetch('/api/network-info', { headers });
+    if (!resp.ok) return null;
+    const body = await resp.json();
+    const info = body?.data ?? body;
+    const host = typeof info?.host === 'string' ? info.host : '';
+    const port = info?.port != null ? String(info.port) : '';
+    if (!host || !port) return null;
+    const deviceIds: Record<string, string> = {};
+    for (const device of Array.isArray(info?.devices) ? info.devices : []) {
+      if (device?.ip && device?.deviceId) deviceIds[String(device.ip)] = String(device.deviceId);
     }
-  } catch { /* usa fallback */ }
+    return {
+      host,
+      port,
+      webhookSecret: typeof info?.webhookSecret === 'string' ? info.webhookSecret : '',
+      deviceIds,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveServerHost(): Promise<string> {
+  const info = await resolveServerInfo();
+  if (info) return sanitizeHost(`${info.host}:${info.port}`);
   return fallbackServerHost();
 }
 
-export function buildControlIdUtilityHtml(devices: { ip: string; name?: string }[], serverHost: string = fallbackServerHost()): string {
+export function buildControlIdUtilityHtml(
+  devices: { ip: string; name?: string }[],
+  serverHost: string = fallbackServerHost(),
+  webhookSecret: string = '',
+  deviceIds: Record<string, string> = {},
+): string {
   const defaultHost = sanitizeHost(serverHost) || DEFAULT_HOST;
   const ips = devices.map((d) => d.ip);
   const names = Object.fromEntries(devices.filter((d) => d.name).map((d) => [d.ip, d.name as string]));
+  const ids = Object.fromEntries(devices.filter((d) => deviceIds[d.ip]).map((d) => [d.ip, deviceIds[d.ip]]));
   return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Configurador Control iD - PortalGuard</title>
 <style>body{font-family:system-ui;background:#111418;color:#e7e9ec;max-width:760px;margin:30px auto;padding:0 16px}
 input,textarea{width:100%;padding:8px;background:#1c2026;color:#fff;border:1px solid #333;border-radius:6px;box-sizing:border-box}
@@ -50,11 +84,14 @@ pre{background:#000;padding:12px;border-radius:6px;white-space:pre-wrap;font-siz
 <button onclick="run()">Aplicar configuração</button><pre id="log"></pre>
 <script>
 const WEBHOOK_PATH=${JSON.stringify(WEBHOOK_PATH)};
+const WEBHOOK_SECRET=${JSON.stringify(webhookSecret)};
+const DEVICE_IDS=${JSON.stringify(ids)};
 const NAMES=${JSON.stringify(names)};
 const log=m=>{document.getElementById('log').textContent+=m+'\\n'};
 function serverHost(){return document.getElementById('srv').value.trim().replace(/^https?:\\/\\//i,'').replace(/\\/.*$/,'')}
 function splitHost(v){const b=v.match(/^\\[([^\\]]+)\\](?::(\\d+))?$/);if(b)return[b[1],b[2]||'8080'];const i=v.lastIndexOf(':');if(i>-1&&/^\\d+$/.test(v.slice(i+1)))return[v.slice(0,i),v.slice(i+1)];return[v,'8080']}
-function makeConfig(){const parts=splitHost(serverHost());const hostname=parts[0];const port=String(parts[1]);const url='http://'+hostname+':'+port+WEBHOOK_PATH;const config={monitor:{request_timeout:'15000',hostname,port,path:WEBHOOK_PATH},push_server:{push_remote_address:url,push_request_timeout:'15000',push_request_period:'5'},general:{online:'1',local_identification:'1'}};if(document.getElementById('lv').checked){config.face_id={liveness_mode:'1',limit_identification_to_display_region:'1'};config.identifier={face_identification_enabled:'1'}}return{url,host:hostname,port,config}}
+function webhookPathFor(ip){const q=[];if(WEBHOOK_SECRET)q.push('secret='+encodeURIComponent(WEBHOOK_SECRET));const did=DEVICE_IDS[ip];if(did)q.push('deviceId='+encodeURIComponent(did));return WEBHOOK_PATH+(q.length?'?'+q.join('&'):'')}
+function makeConfig(ip){const parts=splitHost(serverHost());const hostname=parts[0];const port=String(parts[1]);const path=webhookPathFor(ip);const url='http://'+hostname+':'+port+path;const config={monitor:{request_timeout:'15000',hostname,port,path},push_server:{push_remote_address:url,push_request_timeout:'15000',push_request_period:'5'},general:{online:'1',local_identification:'1'}};if(document.getElementById('lv').checked){config.face_id={liveness_mode:'1',limit_identification_to_display_region:'1'};config.identifier={face_identification_enabled:'1'}}return{url,host:hostname,port,config}}
 async function post(ip,path,body){const r=await fetch('http://'+ip+'/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});const t=await r.text();if(!r.ok)throw new Error(path+' HTTP '+r.status+' '+t);try{return JSON.parse(t)}catch{return {}}}
 async function ensureOnlineServer(ip,s,baseUrl){
 const SRV='PortalGuard Servidor';
@@ -69,10 +106,8 @@ await post(ip,'set_configuration.fcgi?session='+s,{general:{online:'1',local_ide
 log('['+ip+'] servidor online gravado ('+baseUrl+') id='+sid+' e modo online (Pro) ativado ✔')}
 async function applyDeviceName(ip,s,name){if(!name)return;try{const loaded=await post(ip,'load_objects.fcgi?session='+s,{object:'devices',fields:['id','name','ip','public_key']});const list=(loaded&&loaded.devices)||[];const did=String((await post(ip,'system_information.fcgi?session='+s,{})).device_id||'');const self=list.find(d=>String(d.id)===did);if(self){await post(ip,'create_or_modify_objects.fcgi?session='+s,{object:'devices',values:[{id:self.id,name,ip:self.ip,public_key:self.public_key||''}]});log('['+ip+'] nome do aparelho gravado: '+name+' ✔')}}catch(e){log('['+ip+'] AVISO: nome do aparelho falhou: '+e.message)}}
 async function run(){document.getElementById('log').textContent='';
-const mc=makeConfig();
 const ips=document.getElementById('ips').value.split(/\\s+/).filter(Boolean);
-log('Servidor: '+mc.url);
-for(const ip of ips){try{log('['+ip+'] login...');
+for(const ip of ips){try{const mc=makeConfig(ip);log('['+ip+'] Servidor: '+mc.url);log('['+ip+'] login...');
 const s=(await post(ip,'login.fcgi',{login:document.getElementById('u').value,password:document.getElementById('p').value})).session;
 if(!s)throw new Error('sessão não retornada (usuário/senha?)');
 await post(ip,'set_configuration.fcgi?session='+s,mc.config);log('['+ip+'] Servidor Push e Monitor gravados ✔');
@@ -85,8 +120,12 @@ log('Concluído.')}
 }
 
 export async function downloadControlIdUtility(devices: { ip: string; name?: string }[]) {
-  const serverHost = await resolveServerHost();
-  const blob = new Blob([buildControlIdUtilityHtml(devices, serverHost)], { type: 'text/html;charset=utf-8' });
+  const info = await resolveServerInfo();
+  const serverHost = info ? sanitizeHost(`${info.host}:${info.port}`) : fallbackServerHost();
+  const blob = new Blob(
+    [buildControlIdUtilityHtml(devices, serverHost, info?.webhookSecret || '', info?.deviceIds || {})],
+    { type: 'text/html;charset=utf-8' },
+  );
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'config-controlid.html';

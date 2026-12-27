@@ -227,7 +227,6 @@ export interface TopUnit {
   entries: number;
   deliveries: number;
   mails: number;
-  qrPasses: number;
   total: number;
 }
 
@@ -252,8 +251,6 @@ export interface ExecutiveMetrics {
   weekday: { day: string; total: number; Visitantes: number; Entregadores: number; Prestadores: number }[];
   daily: { day: string; date: string; recebidas: number; retiradas: number }[];
   topUnits: TopUnit[];
-  qrPassIssued: number;
-  qrPassRedeemed: number;
   daysInPeriod: number;
 }
 
@@ -497,8 +494,7 @@ function buildDaily(mails: MailRow[]): ExecutiveMetrics['daily'] {
 function buildTopUnits(
   entries: AccessEntryRow[],
   mails: MailRow[],
-  residents: ResidentRow[],
-  qrPasses: { apartment: string; redeemed: boolean }[]
+  residents: ResidentRow[]
 ): TopUnit[] {
   const byResident = new Map<string, ResidentRow>();
   for (const resident of residents) byResident.set(resident.id, resident);
@@ -514,7 +510,6 @@ function buildTopUnits(
         entries: 0,
         deliveries: 0,
         mails: 0,
-        qrPasses: 0,
         total: 0,
       });
     }
@@ -531,10 +526,6 @@ function buildTopUnits(
     const unit = touch(null, mail.resident_id, null);
     if (!unit) continue;
     unit.mails++;
-  }
-  for (const pass of qrPasses) {
-    const unit = units.get(pass.apartment);
-    if (unit) unit.qrPasses++;
   }
 
   for (const unit of units.values()) unit.total = unit.entries + unit.mails;
@@ -563,10 +554,6 @@ export function computeExecutiveMetrics(input: MetricsInput): ExecutiveMetrics {
   const externalTotal = composition.visitor + composition.delivery + composition.service_provider;
   const externalPrevious = compositionPrevious.visitor + compositionPrevious.delivery + compositionPrevious.service_provider;
 
-  const residentById = new Map(input.residents.map((r) => [r.id, r]));
-  const qrPassIssued = entries.filter((e) => !!e.resident_id).length;
-  const qrPassRedeemed = input.incidents.filter((i) => i.resident_id && within(i.created_at, period)).length;
-
   return {
     periodLabel: `${period.from.toLocaleDateString('pt-BR')} a ${period.to.toLocaleDateString('pt-BR')}`,
     range: period,
@@ -587,17 +574,7 @@ export function computeExecutiveMetrics(input: MetricsInput): ExecutiveMetrics {
     hourlyPrevious: buildHourly(entriesPrevious),
     weekday: buildWeekday(entries),
     daily: buildDaily(mails),
-    topUnits: buildTopUnits(
-      entries,
-      mails,
-      input.residents,
-      Array.from(residentById.keys()).map((rid) => ({
-        apartment: residentById.get(rid)!.apartment,
-        redeemed: false,
-      }))
-    ),
-    qrPassIssued,
-    qrPassRedeemed,
+    topUnits: buildTopUnits(entries, mails, input.residents),
     daysInPeriod,
   };
 }

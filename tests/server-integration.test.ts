@@ -28,6 +28,12 @@ let port = 0;
 let base = '';
 let token = '';
 let tmpDir = '';
+const WEBHOOK_SECRET = 'itest-secret';
+
+function webhookUrl(path = '', params = ''): string {
+  const sep = path.includes('?') ? '&' : '?';
+  return `${base}/api/controlid-webhook${path}${sep}secret=${WEBHOOK_SECRET}${params ? `&${params}` : ''}`;
+}
 
 async function waitForServer(url: string, timeoutMs = 15000): Promise<void> {
   const start = Date.now();
@@ -72,6 +78,7 @@ beforeAll(async () => {
       PORTALGUARD_HTTPS_PORT: String(httpsPort),
       PGDATA_DIR: tmpDir,
       PORTALGUARD_DEVICE_MIN_CONFIDENCE: '50',
+      CONTROLID_WEBHOOK_SECRET: WEBHOOK_SECRET,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -89,6 +96,28 @@ beforeAll(async () => {
   token = signin.data.session.access_token;
   expect(signin.data.user?.email).toBe('admin@portalguard.local');
   expect(signin.data.session.user?.email).toBe('admin@portalguard.local');
+
+  // O webhook só aceita dispositivos cadastrados e ativos.
+  const testDevices = ['cid-web-1', 'cid-dec-1', 'cid-dec-2', 'cid-push-1', 'cid-none-1', 'cid-heart-1', 'cid-session-1'];
+  for (let i = 0; i < testDevices.length; i++) {
+    const serial = testDevices[i];
+    const created = await api('/api/table/devices', {
+      method: 'POST',
+      body: JSON.stringify({
+        row: {
+          id: `it_dev_${serial}`,
+          name: `Leitor Teste ${serial}`,
+          type: 'facial_recognition',
+          location: 'Teste',
+          status: 'online',
+          ip_address: `127.0.0.${20 + i}`,
+          serial_number: serial,
+          is_active: true,
+        },
+      }),
+    });
+    expect(created.error).toBeNull();
+  }
 });
 
 function killServer(child: ChildProcess): Promise<void> {
@@ -219,7 +248,7 @@ describe('integração do backend local', () => {
       }),
     });
 
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -238,7 +267,7 @@ describe('integração do backend local', () => {
   });
 
   it('Control iD webhook: usuário só cadastrado no equipamento é negado pelo motor', async () => {
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ event: 1, user_id: 123, user_name: 'Andar - Nome', portal_id: 1, device_id: 'cid-web-1' }),
@@ -248,7 +277,7 @@ describe('integração do backend local', () => {
   });
 
   it('Control iD webhook: identificação negada pelo dispositivo (evento 3)', async () => {
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ event: 3, user_id: 0, portal_id: 1, device_id: 'cid-web-1' }),
@@ -273,14 +302,14 @@ describe('integração do backend local', () => {
       }),
     });
 
-    const byTag = await fetch(`${base}/api/controlid-webhook`, {
+    const byTag = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ event: 1, user_id: 55, user_name: '701 - Carlos Decisao', card_value: '000778899', portal_id: 1, device_id: 'cid-dec-1' }),
     });
     expect((await byTag.json()).event).toBe(7);
 
-    const byName = await fetch(`${base}/api/controlid-webhook`, {
+    const byName = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ event: 1, user_id: 56, user_name: '701 - Carlos Decisao', portal_id: 1, device_id: 'cid-dec-1' }),
@@ -303,7 +332,7 @@ describe('integração do backend local', () => {
       }),
     });
 
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ event: 1, user_id: 57, user_name: 'SALINAS 97 - Carlos Salinas', portal_id: 1, device_id: 'cid-dec-1' }),
@@ -314,7 +343,7 @@ describe('integração do backend local', () => {
   });
 
   it('Control iD webhook: mapeia user_id do iDFace direto para o morador (sem depender do nome)', async () => {
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -330,7 +359,7 @@ describe('integração do backend local', () => {
   });
 
   it('Control iD webhook: confiança abaixo do mínimo nega a liberação', async () => {
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -345,7 +374,7 @@ describe('integração do backend local', () => {
   });
 
   it('Control iD webhook: confiança acima do mínimo libera o morador', async () => {
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -385,7 +414,7 @@ describe('integração do backend local', () => {
       }),
     });
 
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -414,7 +443,7 @@ describe('integração do backend local', () => {
       }),
     });
 
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ event: 1, user_id: 57, user_name: '702 - Inquilino Vencido', portal_id: 1, device_id: 'cid-dec-1' }),
@@ -426,7 +455,7 @@ describe('integração do backend local', () => {
   });
 
   it('Control iD webhook: nega contrato vencido também pelo user_id do iDFace', async () => {
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -452,7 +481,7 @@ describe('integração do backend local', () => {
       }),
     });
 
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ event: 1, user_id: 58, user_name: 'InvASOR Teste', portal_id: 1, device_id: 'cid-dec-1' }),
@@ -469,14 +498,14 @@ describe('integração do backend local', () => {
     });
     expect(queued.error).toBeNull();
 
-    const poll = await fetch(`${base}/api/controlid-webhook?deviceId=cid-push-1`);
+    const poll = await fetch(webhookUrl('', 'deviceId=cid-push-1'));
     expect(poll.status).toBe(200);
     const cmd = await poll.json();
     expect(cmd.endpoint).toBe('set_configuration');
     expect(cmd.verb).toBe('POST');
     expect(cmd.body.push_server).toBeTruthy();
 
-    const result = await fetch(`${base}/api/controlid-webhook?deviceId=cid-push-1`, {
+    const result = await fetch(webhookUrl('', 'deviceId=cid-push-1'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ok: true }),
@@ -491,11 +520,11 @@ describe('integração do backend local', () => {
   });
 
   it('Control iD webhook: fila vazia devolve resposta vazia e heartbeat é aceito', async () => {
-    const empty = await fetch(`${base}/api/controlid-webhook?deviceId=cid-none-1`);
+    const empty = await fetch(webhookUrl('', 'deviceId=cid-none-1'));
     expect(empty.status).toBe(200);
     expect(await empty.text()).toBe('');
 
-    const heartbeat = await fetch(`${base}/api/controlid-webhook`, {
+    const heartbeat = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ device_id: 'cid-heart-1', access_logs: [] }),
@@ -504,7 +533,7 @@ describe('integração do backend local', () => {
   });
 
   it('Control iD webhook: session_is_valid responde true', async () => {
-    const res = await fetch(`${base}/api/controlid-webhook/session_is_valid.fcgi`, {
+    const res = await fetch(webhookUrl('/session_is_valid.fcgi'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ device_id: 'cid-session-1' }),
@@ -519,7 +548,7 @@ describe('integração do backend local', () => {
       body: JSON.stringify({ row: { id: 'it_colab_1', name: 'Domestico Fixo', apartment: '801', person_type: 'empregado' } }),
     });
 
-    const scan = () => fetch(`${base}/api/controlid-webhook`, {
+    const scan = () => fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ event: 1, user_id: 900, user_name: '801 - Domestico Fixo', portal_id: 1, device_id: 'cid-dec-1' }),
@@ -566,7 +595,7 @@ describe('integração do backend local', () => {
       body: JSON.stringify({ row: { id: 'it_prest_1', name: 'Prestador Fixo', apartment: '901', person_type: 'prestador', cpf: '11122233344' } }),
     });
 
-    const scan = () => fetch(`${base}/api/controlid-webhook`, {
+    const scan = () => fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -640,7 +669,7 @@ describe('integração do backend local', () => {
     });
     expect(preRegistro.error).toBeNull();
 
-    const scan = () => fetch(`${base}/api/controlid-webhook`, {
+    const scan = () => fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -723,7 +752,7 @@ describe('integração do backend local', () => {
       body: JSON.stringify({ row: { id: 'it_morador_off', name: 'Morador Ativo Off', apartment: '903', person_type: 'morador' } }),
     });
 
-    const identify = () => fetch(`${base}/api/controlid-webhook`, {
+    const identify = () => fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -751,18 +780,16 @@ describe('integração do backend local', () => {
         },
       }),
     });
-    await api('/api/table/push_command_queue', {
+    const queuedCmd = await api('/api/device-commands', {
       method: 'POST',
       body: JSON.stringify({
-        row: {
-          id: 'it_push_off',
-          command: { verb: 'POST', endpoint: 'execute_actions', body: {} },
-          created_at: new Date().toISOString(),
-          device_id: deviceId,
-          status: 'pending',
-        },
+        device_id: deviceId,
+        endpoint: 'load_objects',
+        body: {},
       }),
     });
+    expect(queuedCmd.error).toBeNull();
+    const queuedCmdId = queuedCmd.data.id;
 
     const off = await api('/api/table/devices', {
       method: 'PATCH',
@@ -777,15 +804,15 @@ describe('integração do backend local', () => {
     expect((await (await identify()).json()).event).toBe(6);
 
     // Comandos (abertura remota/config) não são entregues ao leitor desativado.
-    const push = await fetch(`${base}/api/controlid-webhook?deviceId=${deviceId}`);
+    const push = await fetch(webhookUrl('', `deviceId=${deviceId}`));
     expect(push.status).toBe(200);
     expect((await push.text()).trim()).toBe('');
 
     const fr = await api('/api/table/facial_release_requests?select=*&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'it_fr_off' }])));
     expect(fr.data[0].status).toBe('expired');
 
-    const cmd = await api('/api/table/push_command_queue?select=*&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'it_push_off' }])));
-    expect(cmd.data[0].status).toBe('error');
+    const cmd = await api(`/api/device-commands/${queuedCmdId}`);
+    expect(cmd.data.status).toBe('error');
   });
 
   it('morador reconhecido NÃO gera registro no log de acesso', async () => {
@@ -794,7 +821,7 @@ describe('integração do backend local', () => {
       body: JSON.stringify({ row: { id: 'it_morador_1', name: 'Morador Sem Log', apartment: '802', person_type: 'morador' } }),
     });
 
-    const res = await fetch(`${base}/api/controlid-webhook`, {
+    const res = await fetch(webhookUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ event: 1, user_id: 901, user_name: '802 - Morador Sem Log', portal_id: 1, device_id: 'cid-dec-1' }),
@@ -806,7 +833,7 @@ describe('integração do backend local', () => {
     expect(rows.data).toHaveLength(0);
   });
 
-  it('libera��o facial: aprova��o exige apartamento e morador', async () => {
+  it('liberação facial: aprovação exige apartamento e morador', async () => {
     const semApto = await api('/api/table/facial_release_requests', {
       method: 'POST',
       body: JSON.stringify({
@@ -855,6 +882,318 @@ describe('integração do backend local', () => {
       body: JSON.stringify({ action: 'approve', request_id: 'it_fr_colab', resident_id: 'it_fr_colab' }),
     });
     expect(colabRes.status).toBe(400);
+  });
+
+  it('webhook recusa segredo ausente/errado e dispositivo desconhecido', async () => {
+    const body = JSON.stringify({ event: 1, user_id: hardwareIdFor('it_web_res'), portal_id: 1, device_id: 'cid-web-1' });
+    const headers = { 'Content-Type': 'application/json' };
+
+    const semSegredo = await fetch(`${base}/api/controlid-webhook`, { method: 'POST', headers, body });
+    expect(semSegredo.status).toBe(401);
+
+    const segredoErrado = await fetch(`${base}/api/controlid-webhook?secret=errado`, { method: 'POST', headers, body });
+    expect(segredoErrado.status).toBe(401);
+
+    const desconhecido = await fetch(webhookUrl('', 'deviceId=cid-ghost'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ event: 1, user_id: 1, portal_id: 1 }),
+    });
+    expect(desconhecido.status).toBe(403);
+
+    const semDispositivo = await fetch(webhookUrl(), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ event: 1, user_id: 1, portal_id: 1 }),
+    });
+    expect(semDispositivo.status).toBe(403);
+
+    const conflito = await fetch(webhookUrl('', 'deviceId=cid-web-1'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ event: 1, user_id: 1, portal_id: 1, device_id: 'cid-dec-1' }),
+    });
+    expect(conflito.status).toBe(403);
+  });
+
+  it('dispositivo desativado é negado no webhook e recusado no push-config', async () => {
+    const serial = 'cid-inactive-1';
+    const created = await api('/api/table/devices', {
+      method: 'POST',
+      body: JSON.stringify({
+        row: {
+          id: 'it_dev_inactive',
+          name: 'Leitor Inativo',
+          type: 'facial_recognition',
+          location: 'Teste',
+          status: 'online',
+          ip_address: '127.0.0.99',
+          serial_number: serial,
+          is_active: false,
+        },
+      }),
+    });
+    expect(created.error).toBeNull();
+
+    const ident = await fetch(webhookUrl('', `deviceId=${serial}`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 1,
+        user_id: hardwareIdFor('it_web_res'),
+        portal_id: 1,
+        device_id: serial,
+      }),
+    });
+    expect(ident.status).toBe(200);
+    expect((await ident.json()).event).toBe(6);
+
+    const push = await fetch(`${base}/api/functions/controlid-webhook/push-config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ device_id: serial }),
+    });
+    expect(push.status).toBe(409);
+    expect((await push.json()).data.error).toContain('desativado');
+  });
+
+  it('storage exige URL assinada e network-info/realtime exigem autenticação', async () => {
+    const unsigned = await fetch(`${base}/api/storage/file?bucket=resident-photos&path=it_res_001/foto.png`);
+    expect(unsigned.status).toBe(403);
+
+    const noAuthSign = await fetch(`${base}/api/storage/sign`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bucket: 'resident-photos', path: 'it_res_001/foto.png' }),
+    });
+    expect(noAuthSign.status).toBe(401);
+
+    const sign = await api('/api/storage/sign', {
+      method: 'POST',
+      body: JSON.stringify({ bucket: 'resident-photos', path: 'it_res_001/foto.png', seconds: 60 }),
+    });
+    expect(sign.error).toBeNull();
+    const signedUrl: string = sign.data.signedUrl;
+    expect(signedUrl).toContain('sig=');
+    const signedFile = await fetch(`${base}${signedUrl}`);
+    expect(signedFile.status).toBe(200);
+
+    const tampered = await fetch(`${base}${signedUrl.replace(/sig=[^&]+/, 'sig=deadbeef')}`);
+    expect(tampered.status).toBe(403);
+
+    const netNoAuth = await fetch(`${base}/api/network-info`);
+    expect(netNoAuth.status).toBe(401);
+    const net = await api('/api/network-info');
+    expect(net.error).toBeNull();
+    expect(net.data.webhookSecret).toBe(WEBHOOK_SECRET);
+    expect(Array.isArray(net.data.devices)).toBe(true);
+
+    const sseNoAuth = await fetch(`${base}/api/realtime`);
+    expect(sseNoAuth.status).toBe(401);
+  });
+
+  it('liberação facial recusa texto livre e morador inválido', async () => {
+    await api('/api/table/residents', {
+      method: 'POST',
+      body: JSON.stringify({ row: { id: 'it_fr_prestador', name: 'Prestador Destino', apartment: '906', person_type: 'prestador' } }),
+    });
+    const req = await api('/api/table/facial_release_requests', {
+      method: 'POST',
+      body: JSON.stringify({
+        row: {
+          id: 'it_fr_freetext',
+          subject_key: 'doc:FREETEXT1',
+          visitor_name: 'Visitante Texto Livre',
+          visitor_document: 'FREETEXT1',
+          visitor_type: 'visitor',
+          status: 'pending',
+          requested_at: new Date().toISOString(),
+        },
+      }),
+    });
+    expect(req.error).toBeNull();
+
+    const approve = (payload: Record<string, unknown>) => fetch(`${base}/api/functions/facial-release`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ action: 'approve', request_id: 'it_fr_freetext', ...payload }),
+    });
+
+    expect((await approve({ resident_id: 'it_dest_2', apartment: '999' })).status).toBe(400);
+    expect((await approve({ resident_id: 'it_dest_2', resident_name: 'Outro Nome' })).status).toBe(400);
+    expect((await approve({ resident_id: 'it_fr_prestador' })).status).toBe(400);
+    expect((await approve({ resident_id: 'nao_existe' })).status).toBe(400);
+
+    const still = await api('/api/table/facial_release_requests?select=status&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'it_fr_freetext' }])));
+    expect(still.data[0].status).toBe('pending');
+  });
+
+  it('visitante é localizado pelo documento normalizado mesmo com mais de 1000 cadastros', async () => {
+    const rows = [];
+    const baseTime = new Date(Date.now() - 3600000).toISOString();
+    for (let i = 0; i < 1000; i++) {
+      rows.push({
+        id: `it_bulk_v_${i}`,
+        visitor_name: `Visitante Bulk ${i}`,
+        visitor_document: `BULKDOC${String(i).padStart(4, '0')}`,
+        visitor_type: 'visitor',
+        apartment: '999',
+        entry_time: baseTime,
+        exit_time: baseTime,
+      });
+    }
+    rows.push({
+      id: 'it_bulk_alvo',
+      visitor_name: 'Visitante Bulk Alvo',
+      visitor_document: '555.666.777-88',
+      visitor_type: 'visitor',
+      apartment: '999',
+      entry_time: baseTime,
+      exit_time: baseTime,
+    });
+    const up = await api('/api/table/access_entries/upsert', {
+      method: 'POST',
+      body: JSON.stringify({ rows, onConflict: 'id' }),
+    });
+    expect(up.error).toBeNull();
+
+    const res = await fetch(webhookUrl(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 7,
+        registration: '55566677788',
+        user_name: '999 - Visitante Bulk Alvo',
+        portal_id: 1,
+        device_id: 'cid-dec-1',
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()).event).toBe(6);
+
+    const requests = await api('/api/table/facial_release_requests?select=*&filters=' + encodeURIComponent(JSON.stringify([{ col: 'subject_key', op: 'eq', value: 'doc:55566677788' }])));
+    expect(requests.error).toBeNull();
+    expect(requests.data).toHaveLength(1);
+    expect(requests.data[0].status).toBe('pending');
+  });
+
+  it('homônimos ambíguos de visitante e de morador são negados sem abrir o portão', async () => {
+    const closedAt = new Date(Date.now() - 3600000).toISOString();
+    for (const [i, doc] of ['HOMODOC1', 'HOMODOC2'].entries()) {
+      await api('/api/table/access_entries', {
+        method: 'POST',
+        body: JSON.stringify({
+          row: {
+            id: `it_homo_v_${i}`,
+            visitor_name: 'Homonimo Visitante',
+            visitor_document: doc,
+            visitor_type: 'visitor',
+            apartment: '999',
+            entry_time: closedAt,
+            exit_time: closedAt,
+          },
+        }),
+      });
+    }
+    const visitorScan = await fetch(webhookUrl(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 7,
+        user_name: '902 - Homonimo Visitante',
+        portal_id: 1,
+        device_id: 'cid-dec-2',
+      }),
+    });
+    expect((await visitorScan.json()).event).toBe(6);
+    const homoRequests = await api('/api/table/facial_release_requests?select=id&filters=' + encodeURIComponent(JSON.stringify([{ col: 'visitor_name', op: 'eq', value: 'Homonimo Visitante' }])));
+    expect(homoRequests.data).toHaveLength(0);
+
+    for (const id of ['it_homo_r_1', 'it_homo_r_2']) {
+      await api('/api/table/residents', {
+        method: 'POST',
+        body: JSON.stringify({ row: { id, name: 'Homonimo Morador', apartment: '905', person_type: 'morador' } }),
+      });
+    }
+    const residentScan = await fetch(webhookUrl(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 7,
+        user_name: '905 - Homonimo Morador',
+        portal_id: 1,
+        device_id: 'cid-dec-2',
+      }),
+    });
+    expect((await residentScan.json()).event).toBe(6);
+  });
+
+  it('leitura duplicada de visitante é negada e a seguinte registra a saída', async () => {
+    const nowIso = new Date().toISOString();
+    const pre = await api('/api/table/access_entries', {
+      method: 'POST',
+      body: JSON.stringify({
+        row: {
+          id: 'it_dup_visitor',
+          visitor_name: 'Visitante Duplicado',
+          visitor_document: 'DUP-DOC-1',
+          visitor_type: 'visitor',
+          apartment: '902',
+          entry_time: nowIso,
+          exit_time: null,
+        },
+      }),
+    });
+    expect(pre.error).toBeNull();
+
+    const scan = () => fetch(webhookUrl(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 7,
+        registration: 'DUP-DOC-1',
+        user_name: '902 - Visitante Duplicado',
+        portal_id: 1,
+        device_id: 'cid-dec-2',
+      }),
+    });
+
+    expect((await (await scan()).json()).event).toBe(6);
+    const pending = await api('/api/table/facial_release_requests?select=*&filters=' + encodeURIComponent(JSON.stringify([{ col: 'subject_key', op: 'eq', value: 'doc:DUPDOC1' }])));
+    expect(pending.data).toHaveLength(1);
+    const requestId = pending.data[0].id;
+
+    await api('/api/table/residents', {
+      method: 'POST',
+      body: JSON.stringify({ row: { id: 'it_dup_dest', name: 'Morador Duplicado', apartment: '907', person_type: 'morador' } }),
+    });
+    const approve = await fetch(`${base}/api/functions/facial-release`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ action: 'approve', request_id: requestId, resident_id: 'it_dup_dest' }),
+    });
+    expect(approve.status).toBe(200);
+
+    // Mesma leitura em segundos: anti-duplicação nega e não vira saída.
+    expect((await (await scan()).json()).event).toBe(6);
+    const stillOpen = await api('/api/table/access_entries?select=*&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'it_dup_visitor' }])));
+    expect(stillOpen.data[0].exit_time).toBeNull();
+
+    // Fora da janela: a leitura seguinte registra a saída.
+    await api('/api/table/access_entries', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        set: {
+          entry_time: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+          entry_scan_at: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+        },
+        filters: [{ col: 'id', op: 'eq', value: 'it_dup_visitor' }],
+      }),
+    });
+    expect((await (await scan()).json()).event).toBe(7);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const exited = await api('/api/table/access_entries?select=*&filters=' + encodeURIComponent(JSON.stringify([{ col: 'id', op: 'eq', value: 'it_dup_visitor' }])));
+    expect(exited.data[0].exit_time).toBeTruthy();
   });
 });
 

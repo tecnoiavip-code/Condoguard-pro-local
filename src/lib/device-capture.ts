@@ -16,6 +16,16 @@ function getDeviceSerial(device: Device): string {
   return device.serialNumber || device.id;
 }
 
+function isDeviceActive(device: Device): boolean {
+  return device.isActive !== false;
+}
+
+function assertDeviceActive(device: Device): void {
+  if (!isDeviceActive(device)) {
+    throw new Error('Dispositivo desativado: funções do motor suspensas.');
+  }
+}
+
 /**
  * Verifica no Storage se o morador já possui foto. A lista de moradores usada
  * pelo app costuma vir sem fotos (`photo` vazio), então não dá para confiar
@@ -51,7 +61,9 @@ function normalizePushResult(result: any): any {
 }
 
 /**
- * Queue a command to a device via push_command_queue and poll for result.
+ * Queue a command through the server-authoritative endpoint and poll for result.
+ * O frontend nunca escreve direto em push_command_queue: o servidor valida o
+ * dispositivo (existência/atividade) e o endpoint permitido.
  */
 async function queueCommandAndWait(
   deviceSerial: string,
@@ -59,29 +71,22 @@ async function queueCommandAndWait(
   body: any,
   timeoutMs = 60000,
   signal?: AbortSignal,
-  options?: { verb?: string; queryString?: string }
+  options?: { verb?: string; queryString?: string; contentType?: string }
 ): Promise<any> {
   if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
-  const command: Record<string, unknown> = {
+  const payload: Record<string, unknown> = {
+    device_id: deviceSerial,
     verb: options?.verb || 'POST',
     endpoint,
     body,
-    contentType: 'application/json',
+    contentType: options?.contentType || 'application/json',
   };
-  if (options?.queryString) command.queryString = options.queryString;
+  if (options?.queryString) payload.queryString = options.queryString;
 
-  const { data: inserted, error: insertErr } = await supabase
-    .from('push_command_queue')
-    .insert({
-      device_id: deviceSerial,
-      command,
-      status: 'pending',
-    } as any)
-    .select('id')
-    .single();
+  const { data: inserted, error: insertErr } = await supabase.deviceCommands.queue(payload);
 
-  if (insertErr || !inserted) {
+  if (insertErr || !inserted?.id) {
     throw new Error('Falha ao enfileirar comando: ' + (insertErr?.message || 'unknown'));
   }
 
@@ -92,11 +97,10 @@ async function queueCommandAndWait(
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
     await new Promise(resolve => setTimeout(resolve, 2000));
 
-    const { data: cmd } = await supabase
-      .from('push_command_queue')
-      .select('status, result')
-      .eq('id', commandId)
-      .single();
+    const { data: cmd, error: pollErr } = await supabase.deviceCommands.get(commandId);
+    if (pollErr) {
+      throw new Error(pollErr.message || 'Falha ao consultar comando');
+    }
 
     if (cmd?.status === 'done') {
       return normalizePushResult(cmd.result);
@@ -127,49 +131,11 @@ async function queueBinaryCommandAndWait(
   Object.entries(queryParams).forEach(([key, value]) => params.set(key, String(value)));
   const queryString = params.toString();
 
-  const { data: inserted, error: insertErr } = await supabase
-    .from('push_command_queue')
-    .insert({
-      device_id: deviceSerial,
-      command: {
-        verb: 'POST',
-        endpoint,
-        queryString,
-        body: binaryBase64,
-        contentType: 'application/octet-stream',
-      },
-      status: 'pending',
-    } as any)
-    .select('id')
-    .single();
-
-  if (insertErr || !inserted) {
-    throw new Error('Falha ao enfileirar comando binário: ' + (insertErr?.message || 'unknown'));
-  }
-
-  const commandId = inserted.id;
-  const startTime = Date.now();
-
-  while (Date.now() - startTime < timeoutMs) {
-    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
-    await new Promise(resolve => setTimeout(resolve, 2000));
-
-    const { data: cmd } = await supabase
-      .from('push_command_queue')
-      .select('status, result')
-      .eq('id', commandId)
-      .single();
-
-    if (cmd?.status === 'done') {
-      return normalizePushResult(cmd.result);
-    }
-    if (cmd?.status === 'error') {
-      const errorResult = normalizePushResult(cmd.result);
-      throw new Error(errorResult?.message || errorResult?.error || 'Comando binário retornou erro do dispositivo');
-    }
-  }
-
-  throw new Error('Timeout: o dispositivo não respondeu a tempo. Verifique se está online.');
+  return queueCommandAndWait(deviceSerial, endpoint, binaryBase64, timeoutMs, signal, {
+    verb: 'POST',
+    queryString,
+    contentType: 'application/octet-stream',
+  });
 }
 
 /**
@@ -201,6 +167,7 @@ export async function capturePhotoFromDevice(
   signal?: AbortSignal,
   personInfo?: CapturePersonInfo
 ): Promise<string | null> {
+  assertDeviceActive(device);
   const serial = getDeviceSerial(device);
   if (!serial) throw new Error('Dispositivo sem número de série configurado.');
 
@@ -224,11 +191,7 @@ export async function capturePhotoFromDevice(
 
   // Clean up stale executing/pending commands for this device before starting
   try {
-    await supabase
-      .from('push_command_queue')
-      .update({ status: 'error', result: { error: 'stale_cleanup_before_capture' } as any })
-      .eq('device_id', serial)
-      .in('status', ['executing', 'pending']);
+    await supabase.deviceCommands.clear(serial);
   } catch { /* ignore cleanup errors */ }
 
   try {
@@ -335,6 +298,7 @@ export async function capturePhotoFromDevice(
  * capture the photo without touching the device.
  */
 export async function fetchDeviceFrame(device: Device): Promise<string | null> {
+  assertDeviceActive(device);
   const deviceId = getDeviceSerial(device) || device.id;
   const { data, error } = await supabase.functions.invoke('device-frame', {
     method: 'POST',
@@ -352,6 +316,7 @@ export async function syncTagsFromDevice(
   device: Device,
   onStatus: (msg: string) => void
 ): Promise<Array<{ value: string; userId?: number; userName?: string }>> {
+  assertDeviceActive(device);
   const serial = getDeviceSerial(device);
   if (!serial) throw new Error('Dispositivo sem número de série configurado.');
 
@@ -393,8 +358,8 @@ export async function syncPhotosFromDevices(
   residents: Resident[],
   onProgress: (msg: string, current: number, total: number) => void
 ): Promise<{ synced: number; skipped: number; errors: number }> {
-  const facialDevices = devices.filter(d => d.type === 'facial_recognition');
-  if (facialDevices.length === 0) throw new Error('Nenhum dispositivo facial cadastrado.');
+  const facialDevices = devices.filter(d => d.type === 'facial_recognition' && isDeviceActive(d));
+  if (facialDevices.length === 0) throw new Error('Nenhum dispositivo facial ativo cadastrado.');
 
   const normalizeStr = (s: string) =>
     s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
@@ -515,8 +480,9 @@ export async function syncBiometricToAllDevices(
   photoBase64: string,
   onProgress?: (msg: string, current: number, total: number) => void
 ): Promise<{ synced: number; errors: number; details: string[] }> {
+  facialDevices = facialDevices.filter(isDeviceActive);
   if (facialDevices.length === 0) {
-    return { synced: 0, errors: 0, details: ['Nenhum dispositivo facial cadastrado.'] };
+    return { synced: 0, errors: 0, details: ['Nenhum dispositivo facial ativo cadastrado.'] };
   }
 
   const deviceUserId = Math.abs(hashCode(personInfo.identifier));
@@ -593,7 +559,7 @@ export async function syncTagToAllDevices(
   onProgress?: (msg: string, current: number, total: number) => void
 ): Promise<{ synced: number; errors: number; details: string[] }> {
   const targetDevices = devices.filter(
-    (d) => d.type === 'facial_recognition' || d.type === 'vehicle_tag'
+    (d) => isDeviceActive(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
   );
   if (targetDevices.length === 0 || !tagValue) {
     return { synced: 0, errors: 0, details: [] };
@@ -661,7 +627,7 @@ export async function removeUserFromAllDevices(
   onProgress?: (msg: string, current: number, total: number) => void
 ): Promise<{ removed: number; errors: number; details: string[] }> {
   const targetDevices = devices.filter(
-    (d) => d.type === 'facial_recognition' || d.type === 'vehicle_tag'
+    (d) => isDeviceActive(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
   );
   if (targetDevices.length === 0) {
     return { removed: 0, errors: 0, details: [] };
@@ -716,10 +682,10 @@ export async function reconcileFromDevices(
   onProgress: (msg: string, current: number, total: number) => void
 ): Promise<{ photosAdded: number; tagsAdded: number; skipped: number; errors: number }> {
   const targetDevices = devices.filter(
-    (d) => d.type === 'facial_recognition' || d.type === 'vehicle_tag'
+    (d) => isDeviceActive(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
   );
   if (targetDevices.length === 0) {
-    throw new Error('Nenhum dispositivo facial/tag cadastrado.');
+    throw new Error('Nenhum dispositivo facial/tag ativo cadastrado.');
   }
 
   const normalizeStr = (s: string) =>
@@ -849,7 +815,7 @@ export async function pushConfigToAllDevices(
   devices: Device[],
   onProgress?: (msg: string, current: number, total: number) => void
 ): Promise<{ success: number; errors: number }> {
-  const targets = devices.filter((d) => d.serialNumber);
+  const targets = devices.filter((d) => d.serialNumber && isDeviceActive(d));
   let success = 0;
   let errors = 0;
 
@@ -882,9 +848,9 @@ export async function syncAllResidentsToDevices(
   getResidentPhoto: (residentId: string) => Promise<string | null>,
   onProgress?: (msg: string, current: number, total: number) => void
 ): Promise<{ photosSynced: number; tagsSynced: number; skipped: number; errors: number }> {
-  const facialDevices = devices.filter((d) => d.type === 'facial_recognition');
+  const facialDevices = devices.filter((d) => d.type === 'facial_recognition' && isDeviceActive(d));
   const allTargets = devices.filter(
-    (d) => d.type === 'facial_recognition' || d.type === 'vehicle_tag'
+    (d) => isDeviceActive(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
   );
   if (allTargets.length === 0) {
     return { photosSynced: 0, tagsSynced: 0, skipped: 0, errors: 0 };

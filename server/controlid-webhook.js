@@ -7,11 +7,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-webhook-signature, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Cache-Control': 'no-store',
 };
 
 const sanitizeString = (val, maxLength = 255) => {
@@ -116,17 +116,67 @@ function parseHost(req) {
   return { host, port };
 }
 
-export function buildWebhookConfig(req, { facial = false } = {}) {
+function webhookDataDir() {
+  return process.env.PORTALGUARD_DATA_DIR || process.env.PGDATA_DIR || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'data');
+}
+
+let cachedWebhookSecret = null;
+export function getWebhookSecret() {
+  if (process.env.CONTROLID_WEBHOOK_SECRET) return process.env.CONTROLID_WEBHOOK_SECRET;
+  if (cachedWebhookSecret) return cachedWebhookSecret;
+  const file = path.join(webhookDataDir(), 'webhook-secret');
+  try {
+    if (fs.existsSync(file)) {
+      const saved = fs.readFileSync(file, 'utf8').trim();
+      if (saved) { cachedWebhookSecret = saved; return saved; }
+    }
+  } catch { /* recria abaixo */ }
+  const secret = randomBytes(24).toString('hex');
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, secret, { mode: 0o600 });
+  } catch { /* usa segredo em memória */ }
+  cachedWebhookSecret = secret;
+  return secret;
+}
+
+function safeSecretEqual(provided, expected) {
+  const a = Buffer.from(String(provided ?? ''));
+  const b = Buffer.from(String(expected ?? ''));
+  return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
+}
+
+function findDeviceRow(db, identifier) {
+  if (!identifier) return null;
+  try {
+    return db.prepare('SELECT * FROM devices WHERE id = ? OR serial_number = ? OR ip_address = ? LIMIT 1')
+      .get(identifier, identifier, identifier) || null;
+  } catch {
+    return null;
+  }
+}
+
+function isRowActive(row) {
+  return !!row && !(row.is_active === 0 || row.is_active === '0' || row.is_active === false);
+}
+
+function deviceQueueKey(row) {
+  return row?.serial_number || row?.ip_address || row?.id || null;
+}
+
+export function buildWebhookConfig(req, { facial = false, deviceId = null } = {}) {
   const { host, port } = parseHost(req);
+  const deviceParam = deviceId ? `&deviceId=${encodeURIComponent(deviceId)}` : '';
+  const webhookPath = `/api/controlid-webhook?secret=${encodeURIComponent(getWebhookSecret())}${deviceParam}`;
   const config = {
     monitor: {
       request_timeout: '15000',
       hostname: host,
       port: String(port),
-      path: '/api/controlid-webhook',
+      path: webhookPath,
     },
     push_server: {
-      push_remote_address: `http://${host}:${port}/api/controlid-webhook`,
+      push_remote_address: `http://${host}:${port}${webhookPath}`,
       push_request_timeout: '15000',
       push_request_period: '5',
     },
@@ -157,10 +207,7 @@ export function buildWebhookConfig(req, { facial = false } = {}) {
 export function isFacialDevice(db, deviceId) {
   if (!db || !deviceId) return false;
   try {
-    const row = db.prepare(
-      'SELECT type FROM devices WHERE serial_number = ? OR ip_address = ? OR id = ? LIMIT 1',
-    ).get(deviceId, deviceId, deviceId);
-    return row?.type === 'facial_recognition';
+    return findDeviceRow(db, deviceId)?.type === 'facial_recognition';
   } catch {
     return false;
   }
@@ -332,56 +379,116 @@ const findResidentByDeviceUserId = (db, deviceUserId) => {
     return null;
   }
 };
-const visitorSubjectKey = (document, name) => {
+// Identidade de visitante é SEMPRE pelo documento normalizado. Nome não é
+// chave de identidade: homônimos poderiam abrir o portão para a pessoa errada.
+const visitorSubjectKey = (document) => {
   const doc = normalizeDocument(document);
-  if (doc.length >= 4) return `doc:${doc}`;
-  const normalizedName = normalizeName(name);
-  return normalizedName ? `name:${normalizedName}` : null;
+  return doc.length >= 4 ? `doc:${doc}` : null;
 };
 const storedPhotoUrl = (value) => {
   const url = String(value || '');
   return url.startsWith('data:') ? null : (url || null);
 };
-const visitorSubjectFromEntry = (row) => ({
-  subjectKey: visitorSubjectKey(row.visitor_document, row.visitor_name),
-  entryId: row.id || null,
-  name: row.visitor_name,
-  document: row.visitor_document,
-  visitorType: row.visitor_type,
-  photoUrl: row.photo_url || null,
-});
-const sameVisitorSubject = (entry, subject) => {
-  const entryKey = visitorSubjectKey(entry.visitor_document, entry.visitor_name);
-  return !!entryKey && entryKey === subject.subjectKey;
+const visitorSubjectFromEntry = (row) => {
+  const subjectKey = visitorSubjectKey(row.visitor_document);
+  if (!subjectKey) return null;
+  return {
+    subjectKey,
+    entryId: row.id || null,
+    name: row.visitor_name,
+    document: row.visitor_document,
+    visitorType: row.visitor_type,
+    photoUrl: row.photo_url || null,
+  };
 };
+const sameVisitorSubject = (entry, subject) => {
+  if (!subject?.subjectKey) return false;
+  return visitorSubjectKey(entry.visitor_document) === subject.subjectKey;
+};
+
+const latestVisitorEntryByDocument = (db, document) => {
+  const norm = normalizeDocument(document);
+  if (norm.length < 4) return null;
+  try {
+    return db.prepare(`SELECT id, visitor_name, visitor_document, visitor_type, photo_url, entry_time
+      FROM access_entries
+      WHERE visitor_document_norm = ?
+        AND visitor_type IN ('visitor', 'service_provider', 'delivery')
+      ORDER BY entry_time DESC
+      LIMIT 1`).get(norm) || null;
+  } catch {
+    return null;
+  }
+};
+
 // Procura um cadastro do Novo Cadastro pelo que o equipamento enviou. O leitor
 // pode mandar o documento em `registration`, o id interno (hash de `sp-<doc>`)
-// ou apenas o nome.
+// ou apenas o nome. Busca por nome é exata e rejeita homônimos ambíguos.
 const findVisitorSubject = (db, { registration, userName, userId }) => {
   const reg = normalizeDocument(registration);
-  const name = normalizeName(splitDeviceUserName(userName).name);
+  const rawName = splitDeviceUserName(userName).name || String(userName || '').trim();
+  const name = normalizeName(rawName);
   const uid = Number(userId) || 0;
   if (!reg && !name && !uid) return null;
 
-  const rows = db.prepare(`SELECT id, visitor_name, visitor_document, visitor_type, photo_url, entry_time
-    FROM access_entries
-    WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
-    ORDER BY entry_time DESC
-    LIMIT 1000`).all();
+  if (reg.length >= 4) {
+    const row = latestVisitorEntryByDocument(db, reg);
+    if (row) return visitorSubjectFromEntry(row);
+  }
 
-  for (const row of rows) {
-    const doc = normalizeDocument(row.visitor_document);
-    if (reg && doc && reg === doc) return visitorSubjectFromEntry(row);
-  }
   if (uid > 0) {
-    for (const row of rows) {
-      if (!row.visitor_document) continue;
-      if (hardwareIdFor(`sp-${row.visitor_document}`) === uid) return visitorSubjectFromEntry(row);
-    }
+    try {
+      const docs = db.prepare(`SELECT visitor_document, MAX(entry_time) AS last_entry
+        FROM access_entries
+        WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
+          AND visitor_document IS NOT NULL AND trim(visitor_document) != ''
+        GROUP BY visitor_document
+        ORDER BY last_entry DESC`).all();
+      const match = docs.find((row) => {
+        if (!visitorSubjectKey(row.visitor_document)) return false;
+        const raw = String(row.visitor_document);
+        const norm = normalizeDocument(raw);
+        return hardwareIdFor(`sp-${raw}`) === uid
+          || (norm && hardwareIdFor(`sp-${norm}`) === uid);
+      });
+      if (match) {
+        const row = latestVisitorEntryByDocument(db, match.visitor_document);
+        if (row) return visitorSubjectFromEntry(row);
+      }
+    } catch { /* segue sem uid */ }
   }
+
   if (name) {
-    for (const row of rows) {
-      if (normalizeName(row.visitor_name) === name) return visitorSubjectFromEntry(row);
+    let rows = [];
+    try {
+      rows = db.prepare(`SELECT id, visitor_name, visitor_document, visitor_type, photo_url, entry_time
+        FROM access_entries
+        WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
+          AND lower(trim(visitor_name)) = lower(trim(?))
+        ORDER BY entry_time DESC`).all(rawName);
+    } catch { rows = []; }
+    if (rows.length === 0) {
+      try {
+        const distinctNames = db.prepare(`SELECT DISTINCT visitor_name FROM access_entries
+          WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
+            AND visitor_name IS NOT NULL AND trim(visitor_name) != ''`).all();
+        for (const entry of distinctNames) {
+          if (normalizeName(entry.visitor_name) !== name) continue;
+          const found = db.prepare(`SELECT id, visitor_name, visitor_document, visitor_type, photo_url, entry_time
+            FROM access_entries
+            WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
+              AND visitor_name = ?
+            ORDER BY entry_time DESC`).all(entry.visitor_name);
+          rows.push(...found);
+        }
+        rows.sort((a, b) => String(b.entry_time || '').localeCompare(String(a.entry_time || '')));
+      } catch { /* segue sem nome */ }
+    }
+    const candidates = rows.filter((row) => visitorSubjectKey(row.visitor_document));
+    if (candidates.length > 0) {
+      const uniqueKeys = new Set(candidates.map((row) => visitorSubjectKey(row.visitor_document)));
+      if (uniqueKeys.size > 1) return { ambiguous: true, name: rawName };
+      return visitorSubjectFromEntry(candidates[0]);
     }
   }
   return null;
@@ -413,36 +520,39 @@ const evaluateCentralAccess = async (db, payload) => {
       resident = findResidentByDeviceUserId(db, deviceUserId);
     }
 
+    let ambiguousIdentity = false;
     if (!resident && userName) {
       const { apartment: apt, name: rawName } = splitDeviceUserName(userName);
       if (apt && rawName) {
-        const rows = db.prepare(
-          'SELECT id, name, apartment, contract_type, contract_end_date, person_type FROM residents WHERE apartment LIKE ?'
-        ).all(`%${apt}%`);
         const target = normalizeName(rawName);
-        // Antes de aceitar qualquer morador por semelhança de nome, verifica se
-        // o documento/id do equipamento corresponde a um cadastro do Novo
-        // Cadastro. Isso evita liberar um visitante como morador só porque o
-        // nome bate parcialmente com o de alguém do apartamento.
+        // Visitante cadastrado no Novo Cadastro tem prioridade sobre o nome
+        // do morador: primeiro pelo documento/id informado pelo leitor.
         const registeredVisitor = findVisitorSubject(db, {
           registration: payload?.registration,
           userId: payload?.user_id,
         });
-        if (!registeredVisitor) {
-          const exact = rows.find((r) => normalizeName(r.name) === target);
-          if (exact) {
-            resident = exact;
-          } else {
-            const namedVisitor = findVisitorSubject(db, { userName });
-            if (!namedVisitor) {
-              resident = rows.find((r) => {
-                const rn = normalizeName(r.name);
-                return rn.includes(target) || target.includes(rn);
-              }) || null;
-            }
+        if (registeredVisitor?.ambiguous) {
+          ambiguousIdentity = true;
+        } else if (!registeredVisitor) {
+          const namedVisitor = findVisitorSubject(db, { userName });
+          if (namedVisitor?.ambiguous) {
+            ambiguousIdentity = true;
+          } else if (!namedVisitor) {
+            // Morador: apartamento exato + nome exato (sem substring). Se
+            // houver mais de um cadastro com o mesmo nome no apartamento,
+            // recusa para não abrir para a pessoa errada.
+            const rows = db.prepare(
+              "SELECT id, name, apartment, contract_type, contract_end_date, person_type FROM residents WHERE TRIM(apartment) = ? COLLATE NOCASE"
+            ).all(apt.trim());
+            const exact = rows.filter((r) => normalizeName(r.name) === target);
+            if (exact.length === 1) resident = exact[0];
+            else if (exact.length > 1) ambiguousIdentity = true;
           }
         }
       }
+    }
+    if (!resident && ambiguousIdentity) {
+      return { allow: false, reason: 'Cadastro ambíguo: identifique pelo documento', source: 'db' };
     }
 
     if (resident) {
@@ -473,12 +583,19 @@ const evaluateCentralAccess = async (db, payload) => {
     }
 
     // Not a resident: check restriction list by name
-    if (userName) {
-      const cleanName = userName.replace(/^(\d+\w?)\s*[-–]\s*/, '').trim();
-      const blocked = db.prepare(
-        'SELECT id, visitor_name FROM blocked_visitors WHERE is_active = 1 AND visitor_name LIKE ? LIMIT 50'
-      ).all(`%${cleanName}%`).find((b) => normalizeName(b.visitor_name) === normalizeName(cleanName));
-      if (blocked) return { allow: false, reason: 'Pessoa bloqueada', source: 'db' };
+    if (userName || payload?.registration) {
+      const cleanName = userName ? (splitDeviceUserName(userName).name || userName) : '';
+      const cleanNameNorm = normalizeName(cleanName);
+      const incomingDoc = normalizeDocument(payload?.registration);
+      try {
+        const blockedRows = db.prepare('SELECT visitor_document, visitor_name FROM blocked_visitors WHERE is_active = 1').all();
+        const blocked = blockedRows.find((b) => {
+          const bDoc = normalizeDocument(b.visitor_document);
+          if (incomingDoc.length >= 4 && bDoc && incomingDoc === bDoc) return true;
+          return cleanNameNorm && normalizeName(b.visitor_name) === cleanNameNorm;
+        });
+        if (blocked) return { allow: false, reason: 'Pessoa bloqueada', source: 'db' };
+      } catch { /* segue */ }
     }
 
     if (incomingEvent === 3 || incomingEvent === 6) {
@@ -493,6 +610,9 @@ const evaluateCentralAccess = async (db, payload) => {
       userName,
       userId: payload?.user_id,
     });
+    if (visitorSubject?.ambiguous) {
+      return { allow: false, reason: 'Cadastro de visitante ambíguo: use o documento', source: 'db' };
+    }
     if (visitorSubject) {
       return { allow: false, reason: 'Visitante reconhecido', source: 'db', visitor_subject: visitorSubject };
     }
@@ -635,12 +755,8 @@ export function registerControlidWebhook(app, ctx) {
   // Descobre o endereço (ip:porta) do leitor para puxar o frame da câmera.
   function resolveDeviceAddress(deviceId) {
     if (!deviceId) return null;
-    try {
-      const row = db.prepare('SELECT ip_address FROM devices WHERE serial_number = ? OR ip_address = ? LIMIT 1').get(deviceId, deviceId);
-      return row?.ip_address || null;
-    } catch {
-      return null;
-    }
+    const row = findDeviceRow(db, deviceId);
+    return isRowActive(row) ? (row.ip_address || null) : null;
   }
 
   // Captura o corpo bruto ANTES do express.json consumir o stream.
@@ -713,12 +829,12 @@ export function registerControlidWebhook(app, ctx) {
       db.prepare(`INSERT INTO access_entries (
         id, apartment, auto_recognized, badge_number, company, entry_time, entry_scan_at, exit_time,
         notes, photo_url, purpose, registered_by, resident_id, resident_name,
-        vehicle_color, vehicle_model, vehicle_plate, visitor_document, visitor_name, visitor_type
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        vehicle_color, vehicle_model, vehicle_plate, visitor_document, visitor_document_norm, visitor_name, visitor_type
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         id, resident.apartment || '', 1, null, null, ts, ts, null,
         `Entrada automática (leitor) - ${label}`,
         null, null, null, resident.id, name,
-        null, null, null, resident.cpf || '', name, 'service_provider'
+        null, null, null, resident.cpf || '', normalizeDocument(resident.cpf) || null, name, 'service_provider'
       );
       const inserted = db.prepare('SELECT * FROM access_entries WHERE id = ?').get(id);
       notifyRealtime('access_entries', 'INSERT', { ...inserted, auto_recognized: !!inserted.auto_recognized });
@@ -759,10 +875,12 @@ export function registerControlidWebhook(app, ctx) {
 
   function loadVisitorEntries(subject) {
     try {
+      const doc = normalizeDocument(subject?.document || String(subject?.subjectKey || '').replace(/^doc:/, ''));
+      if (doc.length < 4) return [];
       return db.prepare(`SELECT * FROM access_entries
         WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
-        ORDER BY entry_time DESC
-        LIMIT 1000`).all().filter((entry) => sameVisitorSubject(entry, subject));
+          AND visitor_document_norm = ?
+        ORDER BY entry_time DESC`).all(doc);
     } catch {
       return [];
     }
@@ -795,7 +913,7 @@ export function registerControlidWebhook(app, ctx) {
       // O leitor pode capturar o mesmo rosto mais de uma vez em segundos: não
       // transformar a segunda leitura em saída.
       if (scanAge !== null && scanAge < FACIAL_SCAN_DEBOUNCE_MS) {
-        return { ...base, allow: true, reason: 'Entrada em andamento', source: 'db', visitor_action: 'entry', visitor_entry_id: active.id };
+        return { ...base, allow: false, reason: 'Leitura duplicada - aguarde', source: 'db', visitor_action: 'duplicate', visitor_entry_id: active.id };
       }
 
       // Já entrou (a portaria liberou esta visita): a leitura seguinte é a saída.
@@ -947,7 +1065,7 @@ export function registerControlidWebhook(app, ctx) {
     if (deviceTypeCache.has(deviceId)) return deviceTypeCache.get(deviceId) ?? null;
     let resolvedType = null;
     try {
-      const row = db.prepare('SELECT type FROM devices WHERE serial_number = ? OR ip_address = ? LIMIT 1').get(deviceId, deviceId);
+      const row = findDeviceRow(db, deviceId);
       resolvedType = typeof row?.type === 'string' ? row.type : null;
     } catch (e) {
       console.error('Error resolving device type for identification response:', e);
@@ -974,20 +1092,23 @@ export function registerControlidWebhook(app, ctx) {
   const EMPTY_QUEUE_CACHE_MS = 8000;
 
   function isDeviceActive(deviceId) {
-    if (!deviceId) return true;
+    if (!deviceId) return false;
     const checkedAt = deviceActiveCheckedAt.get(deviceId) || 0;
     if (deviceActiveCache.has(deviceId) && (Date.now() - checkedAt) < DEVICE_ACTIVE_CACHE_MS) {
-      return deviceActiveCache.get(deviceId) !== false;
+      return deviceActiveCache.get(deviceId) === true;
     }
+    let active = false;
     try {
-      const row = db.prepare('SELECT is_active FROM devices WHERE serial_number = ? OR ip_address = ? LIMIT 1').get(deviceId, deviceId);
-      const active = !(row?.is_active === 0 || row?.is_active === '0' || row?.is_active === false);
-      deviceActiveCache.set(deviceId, active);
-      deviceActiveCheckedAt.set(deviceId, Date.now());
-      return active;
+      const row = findDeviceRow(db, deviceId);
+      // Fail-closed: dispositivo não cadastrado nunca é considerado ativo.
+      active = isRowActive(row);
     } catch (e) {
-      return true;
+      console.error('Error checking device active state:', e);
+      active = false;
     }
+    deviceActiveCache.set(deviceId, active);
+    deviceActiveCheckedAt.set(deviceId, Date.now());
+    return active;
   }
 
   function updateDeviceStatus(deviceId) {
@@ -996,37 +1117,40 @@ export function registerControlidWebhook(app, ctx) {
     if (nowMs - lastWriteMs < DEVICE_STATUS_WRITE_INTERVAL_MS) return;
     lastDeviceStatusWriteMap.set(deviceId, nowMs);
 
-    let rowId = deviceRowIdCache.get(deviceId);
-    if (!rowId) {
-      const row = db.prepare('SELECT id FROM devices WHERE serial_number = ? OR ip_address = ? LIMIT 1').get(deviceId, deviceId);
-      if (row?.id) { rowId = row.id; deviceRowIdCache.set(deviceId, rowId); }
-    }
-    if (rowId) {
-      db.prepare("UPDATE devices SET last_sync = ?, status = 'online' WHERE id = ?").run(now(), rowId);
-      const updated = db.prepare('SELECT * FROM devices WHERE id = ?').get(rowId);
-      deviceActiveCache.set(deviceId, !(updated?.is_active === 0 || updated?.is_active === '0' || updated?.is_active === false));
-      deviceActiveCheckedAt.set(deviceId, Date.now());
+    try {
+      const row = findDeviceRow(db, deviceId);
+      if (!row?.id || !isRowActive(row)) return;
+      db.prepare("UPDATE devices SET last_sync = ?, status = 'online' WHERE id = ? AND is_active = 1").run(now(), row.id);
+      const updated = db.prepare('SELECT * FROM devices WHERE id = ?').get(row.id);
+      for (const key of [deviceId, row.id, row.serial_number, row.ip_address]) {
+        if (!key) continue;
+        deviceActiveCache.set(key, isRowActive(updated));
+        deviceActiveCheckedAt.set(key, Date.now());
+        deviceRowIdCache.set(key, row.id);
+      }
       notifyRealtime('devices', 'UPDATE', updated);
+    } catch (e) {
+      console.error('Error updating device status:', e);
     }
   }
 
   function matchResident(userName) {
     if (!userName || userName === 'Desconhecido') return null;
-
-    const aptNameMatch = userName.match(/^(\d+)\s*[-–]\s*(.+)$/);
-    if (aptNameMatch) {
-      const apartment = aptNameMatch[1].trim();
-      const name = aptNameMatch[2].trim();
-
-      const byAptName = db.prepare('SELECT id, name, apartment FROM residents WHERE apartment = ? AND name LIKE ? LIMIT 1')
-        .get(apartment, `%${name}%`);
-      if (byAptName) return byAptName;
-
-      const byApt = db.prepare('SELECT id, name, apartment FROM residents WHERE apartment = ? LIMIT 1').get(apartment);
-      if (byApt) return byApt;
+    const { apartment, name } = splitDeviceUserName(userName);
+    if (apartment && name) {
+      const rows = db.prepare(
+        "SELECT id, name, apartment FROM residents WHERE TRIM(apartment) = ? COLLATE NOCASE"
+      ).all(apartment.trim());
+      const target = normalizeName(name);
+      const exact = rows.filter((row) => normalizeName(row.name) === target);
+      if (exact.length === 1) return exact[0];
+      if (exact.length > 1) return null;
     }
-
-    return db.prepare('SELECT id, name, apartment FROM residents WHERE name LIKE ? LIMIT 1').get(`%${userName}%`) || null;
+    const target = normalizeName(name || userName);
+    if (!target) return null;
+    const all = db.prepare('SELECT id, name, apartment FROM residents').all();
+    const matches = all.filter((row) => normalizeName(row.name) === target);
+    return matches.length === 1 ? matches[0] : null;
   }
 
   function processAccessLogs(deviceId, objectChanges) {
@@ -1096,6 +1220,41 @@ export function registerControlidWebhook(app, ctx) {
       const deviceId = extractDeviceId(urlPath, query, payload, req);
       const isFcgiCallback = urlPath.toLowerCase().includes('.fcgi');
 
+      // ===== Autenticação do dispositivo =====
+      // O segredo compartilhado (query/header) vem na configuração enviada ao
+      // leitor e o identificador precisa pertencer a um dispositivo cadastrado.
+      // Requisições sem segredo, com dispositivo desconhecido ou com
+      // identificadores conflitantes são recusadas (fail-closed).
+      const providedSecret = query.secret || req.headers['x-webhook-secret'] || req.headers['x-controlid-secret'];
+      if (!safeSecretEqual(providedSecret, getWebhookSecret())) {
+        res.set(corsHeaders).status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const identifierCandidates = [
+        deviceId,
+        query.deviceId, query.device_id,
+        req.headers['x-device-id'],
+        payload?.device_id, payload?.deviceId, payload?.serial,
+      ].filter((v) => typeof v === 'string' && v.trim().length > 0);
+      let deviceRow = null;
+      for (const candidate of identifierCandidates) {
+        const row = findDeviceRow(db, candidate);
+        if (!row) {
+          res.set(corsHeaders).status(403).json({ error: 'Unknown device' });
+          return;
+        }
+        if (deviceRow && deviceRow.id !== row.id) {
+          res.set(corsHeaders).status(403).json({ error: 'Device mismatch' });
+          return;
+        }
+        deviceRow = row;
+      }
+      if (!deviceRow) {
+        res.set(corsHeaders).status(403).json({ error: 'Unknown device' });
+        return;
+      }
+      const canonicalDeviceId = deviceQueueKey(deviceRow) || deviceId;
+
       if (eventType !== 'device_is_alive') {
         console.log('Control iD webhook received:', {
           method: req.method,
@@ -1129,14 +1288,14 @@ export function registerControlidWebhook(app, ctx) {
             const staleThreshold = new Date(nowMs - 120000).toISOString();
             runBackground('expireStaleCommands', (async () => {
               db.prepare("UPDATE push_command_queue SET status = 'error', result = ? WHERE device_id = ? AND status = 'executing' AND executed_at < ?")
-                .run(JSON.stringify({ error: 'auto_expired_stale_executing' }), deviceId, staleThreshold);
+                .run(JSON.stringify({ error: 'auto_expired_stale_executing' }), canonicalDeviceId, staleThreshold);
             })());
           }
         }
 
         // POST com corpo = resultado de um comando enviado antes
         if (req.method === 'POST' && req.rawBody && req.rawBody.trim()) {
-          const executingCmd = db.prepare("SELECT id, command, executed_at FROM push_command_queue WHERE device_id = ? AND status = 'executing' ORDER BY created_at ASC LIMIT 1").get(deviceId);
+          const executingCmd = db.prepare("SELECT id, command, executed_at FROM push_command_queue WHERE device_id = ? AND status = 'executing' ORDER BY created_at ASC LIMIT 1").get(canonicalDeviceId);
 
           if (executingCmd) {
             const executedAt = executingCmd.executed_at ? new Date(executingCmd.executed_at).getTime() : 0;
@@ -1167,7 +1326,7 @@ export function registerControlidWebhook(app, ctx) {
         const emptyUntil = emptyQueueUntilMap.get(deviceId) || 0;
         let pendingCmd = null;
         if (nowMsQ >= emptyUntil) {
-          pendingCmd = db.prepare("SELECT id, command FROM push_command_queue WHERE device_id = ? AND status = 'pending' ORDER BY created_at ASC LIMIT 1").get(deviceId);
+          pendingCmd = db.prepare("SELECT id, command FROM push_command_queue WHERE device_id = ? AND status = 'pending' ORDER BY created_at ASC LIMIT 1").get(canonicalDeviceId);
           if (!pendingCmd) emptyQueueUntilMap.set(deviceId, nowMsQ + EMPTY_QUEUE_CACHE_MS);
         }
 
@@ -1209,12 +1368,12 @@ export function registerControlidWebhook(app, ctx) {
             lastConfigRefreshCheckMap.set(deviceId, nowMs);
             runBackground('autoRefreshConfig', (async () => {
               const cutoff = new Date(nowMs - CONFIG_REFRESH_INTERVAL_MS).toISOString();
-              const lastCfg = db.prepare("SELECT created_at FROM push_command_queue WHERE device_id = ? AND status = 'done' AND json_extract(command, '$.endpoint') = 'set_configuration' AND created_at >= ? LIMIT 1").get(deviceId, cutoff);
+              const lastCfg = db.prepare("SELECT created_at FROM push_command_queue WHERE device_id = ? AND status = 'done' AND json_extract(command, '$.endpoint') = 'set_configuration' AND created_at >= ? LIMIT 1").get(canonicalDeviceId, cutoff);
 
               if (!lastCfg) {
-                const pendingCfg = db.prepare("SELECT id FROM push_command_queue WHERE device_id = ? AND status IN ('pending','executing') AND json_extract(command, '$.endpoint') = 'set_configuration' LIMIT 1").get(deviceId);
+                const pendingCfg = db.prepare("SELECT id FROM push_command_queue WHERE device_id = ? AND status IN ('pending','executing') AND json_extract(command, '$.endpoint') = 'set_configuration' LIMIT 1").get(canonicalDeviceId);
                 if (!pendingCfg) {
-                  insertPushCommand(deviceId, { verb: 'POST', endpoint: 'set_configuration', body: buildWebhookConfig(req, { facial: isFacialDevice(db, deviceId) }), contentType: 'application/json' });
+                  insertPushCommand(canonicalDeviceId, { verb: 'POST', endpoint: 'set_configuration', body: buildWebhookConfig(req, { facial: isFacialDevice(db, canonicalDeviceId), deviceId: canonicalDeviceId }), contentType: 'application/json' });
                   console.log('Auto-queued config refresh for device:', deviceId);
                 }
               }
@@ -1233,11 +1392,11 @@ export function registerControlidWebhook(app, ctx) {
         if (deviceId) {
           const staleThreshold = new Date(Date.now() - 120000).toISOString();
           db.prepare("UPDATE push_command_queue SET status = 'error', result = ? WHERE device_id = ? AND status = 'executing' AND executed_at < ?")
-            .run(JSON.stringify({ error: 'auto_expired_stale_executing' }), deviceId, staleThreshold);
+            .run(JSON.stringify({ error: 'auto_expired_stale_executing' }), canonicalDeviceId, staleThreshold);
         }
 
         const executingCmd = deviceId
-          ? db.prepare("SELECT id, command FROM push_command_queue WHERE device_id = ? AND status = 'executing' ORDER BY created_at ASC LIMIT 1").get(deviceId)
+          ? db.prepare("SELECT id, command FROM push_command_queue WHERE device_id = ? AND status = 'executing' ORDER BY created_at ASC LIMIT 1").get(canonicalDeviceId)
           : null;
 
         if (executingCmd) {
@@ -1253,31 +1412,47 @@ export function registerControlidWebhook(app, ctx) {
         return;
       }
 
-      // ===== SEND CONFIG: envia config direto ao IP do dispositivo =====
+      // ===== SEND CONFIG: envia config direto ao IP cadastrado do dispositivo =====
       if (eventType === 'send_config' && req.method === 'POST') {
-        const targetIp = payload.device_ip;
-        const targetPort = payload.device_port || '80';
-        const targetSerial = payload.device_serial || '';
-
-        if (!targetIp) {
-          res.set(corsHeaders).status(400).json({ error: 'device_ip is required' });
+        if (!isRowActive(deviceRow)) {
+          res.set(corsHeaders).status(409).json({ error: 'Dispositivo desativado no PortalGuard: funções do motor suspensas' });
           return;
         }
-
-        if (!isDeviceActive(targetSerial || targetIp)) {
-          res.set(corsHeaders).status(409).json({ error: 'Dispositivo desativado no PortalGuard: funções do motor suspensas' });
+        // O destino vem SEMPRE do cadastro do dispositivo autenticado (evita SSRF
+        // para IPs arbitrários enviados no corpo).
+        const rawAddress = String(deviceRow.ip_address || '').trim();
+        const addrMatch = rawAddress.match(/^([A-Za-z0-9.\-]+)(?::(\d{1,5}))?$/);
+        if (!addrMatch) {
+          res.set(corsHeaders).status(400).json({ error: 'Dispositivo sem endereço IP válido cadastrado' });
+          return;
+        }
+        const targetIp = addrMatch[1];
+        let targetPort = addrMatch[2] || '80';
+        const payloadPort = String(payload.device_port || '').trim();
+        if (payloadPort) {
+          if (!/^\d{1,5}$/.test(payloadPort)) {
+            res.set(corsHeaders).status(400).json({ error: 'device_port inválido' });
+            return;
+          }
+          targetPort = payloadPort;
+        }
+        if (payload.device_ip && String(payload.device_ip).trim() !== targetIp) {
+          res.set(corsHeaders).status(400).json({ error: 'device_ip difere do endereço cadastrado do dispositivo' });
           return;
         }
 
         console.log('Sending monitor config to device:', targetIp);
-        const fullConfig = buildWebhookConfig(req, { facial: isFacialDevice(db, targetSerial || targetIp) });
+        const fullConfig = buildWebhookConfig(req, { facial: deviceRow.type === 'facial_recognition', deviceId: canonicalDeviceId });
 
         try {
           const loginUrl = `http://${targetIp}:${targetPort}/login.fcgi`;
           const loginResp = await fetch(loginUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ login: 'admin', password: 'admin' }),
+            body: JSON.stringify({
+              login: process.env.CONTROLID_DEVICE_LOGIN || 'admin',
+              password: process.env.CONTROLID_DEVICE_PASSWORD || 'admin',
+            }),
             signal: AbortSignal.timeout(10000),
           });
 
@@ -1294,7 +1469,7 @@ export function registerControlidWebhook(app, ctx) {
             return;
           }
 
-          const configUrl = `http://${targetIp}:${targetPort}/set_configuration.fcgi?session=${session}`;
+          const configUrl = `http://${targetIp}:${targetPort}/set_configuration.fcgi?session=${encodeURIComponent(session)}`;
           const configResp = await fetch(configUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1306,7 +1481,7 @@ export function registerControlidWebhook(app, ctx) {
 
           let verifyData = null;
           try {
-            const verifyUrl = `http://${targetIp}:${targetPort}/get_configuration.fcgi?session=${session}`;
+            const verifyUrl = `http://${targetIp}:${targetPort}/get_configuration.fcgi?session=${encodeURIComponent(session)}`;
             const verifyResp = await fetch(verifyUrl, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -1318,7 +1493,7 @@ export function registerControlidWebhook(app, ctx) {
             console.log('Could not verify config:', e);
           }
 
-          insertControlidLog(targetSerial || targetIp, 'config_push', { sent_config: fullConfig, verify_result: verifyData, config_response: configResult, target_ip: targetIp }, true);
+          insertControlidLog(canonicalDeviceId, 'config_push', { sent_config: fullConfig, verify_result: verifyData, config_response: configResult, target_ip: targetIp }, true);
 
           res.set(corsHeaders).status(configResp.ok ? 200 : 502).json({
             success: configResp.ok,
@@ -1340,26 +1515,30 @@ export function registerControlidWebhook(app, ctx) {
 
       // ===== PUSH CONFIG: enfileira set_configuration via push mode =====
       if (eventType === 'push_config' && req.method === 'POST') {
-        const targetDeviceId = payload.device_id || payload.deviceId || deviceId;
-
-        if (!targetDeviceId) {
-          res.set(corsHeaders).status(400).json({ error: 'device_id is required' });
+        const requestedId = payload.device_id || payload.deviceId || deviceId;
+        const targetRow = requestedId ? findDeviceRow(db, requestedId) : deviceRow;
+        if (!targetRow) {
+          res.set(corsHeaders).status(404).json({ error: 'Dispositivo não encontrado' });
           return;
         }
-
-        const fullConfig = buildWebhookConfig(req, { facial: isFacialDevice(db, targetDeviceId) });
+        if (!isRowActive(targetRow)) {
+          res.set(corsHeaders).status(409).json({ error: 'Dispositivo desativado no PortalGuard: funções do motor suspensas' });
+          return;
+        }
+        const targetKey = deviceQueueKey(targetRow);
+        const fullConfig = buildWebhookConfig(req, { facial: targetRow.type === 'facial_recognition', deviceId: targetKey });
         const command = { verb: 'POST', endpoint: 'set_configuration', body: fullConfig, contentType: 'application/json' };
 
         try {
-          insertPushCommand(targetDeviceId, command);
+          insertPushCommand(targetKey, command);
         } catch (e) {
           console.error('Error queuing push command:', e);
           res.set(corsHeaders).status(500).json({ error: 'Failed to queue command', details: e.message });
           return;
         }
 
-        console.log('Queued push config for device (DB-backed):', targetDeviceId);
-        insertControlidLog(targetDeviceId, 'config_push_queued', { queued_config: fullConfig }, false);
+        console.log('Queued push config for device (DB-backed):', targetKey);
+        insertControlidLog(targetKey, 'config_push_queued', { queued_config: fullConfig }, false);
 
         res.set(corsHeaders).status(200).json({
           success: true,
@@ -1599,32 +1778,26 @@ export function registerControlidWebhook(app, ctx) {
               closeVisitorEntry(finalDecision.visitor_entry_id);
             }
 
-            // Auto-sync de vehicle_tag
+            // Auto-sync de vehicle_tag: somente morador único com apartamento
+            // e nome exatos (sem substring/LIKE que possa gravar na pessoa errada).
             const cardValue = String(payload.card_value || '');
             const identUserName = String(payload.user_name || '');
-            if (cardValue && identUserName) {
+            if (cardValue && identUserName && deviceRow.type === 'vehicle_tag') {
               try {
-                const deviceRow = db.prepare('SELECT type FROM devices WHERE serial_number = ? OR ip_address = ? LIMIT 1').get(effectiveDeviceId, effectiveDeviceId);
-                if (deviceRow?.type === 'vehicle_tag') {
-                  const aptMatch = identUserName.match(/^(\d+\w?)\s*[-–]\s*(.+)$/i);
-                  if (aptMatch) {
-                    const [, apt, extractedName] = aptMatch;
-                    const normalizedName = extractedName.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-
-                    const residents = db.prepare('SELECT id, name, vehicle_tag FROM residents WHERE apartment LIKE ?').all(`%${apt.trim()}`);
-
-                    if (residents.length > 0) {
-                      const matched = residents.find((resident) => {
-                        const residentName = String(resident.name).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-                        return residentName.includes(normalizedName) || normalizedName.includes(residentName);
-                      }) || (residents.length === 1 ? residents[0] : null);
-
-                      if (matched && matched.vehicle_tag !== cardValue) {
-                        db.prepare('UPDATE residents SET vehicle_tag = ? WHERE id = ?').run(cardValue, matched.id);
-                        const updated = db.prepare('SELECT * FROM residents WHERE id = ?').get(matched.id);
-                        notifyRealtime('residents', 'UPDATE', updated);
-                        console.log(`Auto-synced vehicle_tag ${cardValue} to resident ${matched.name} (${apt})`);
-                      }
+                const { apartment: apt, name: extractedName } = splitDeviceUserName(identUserName);
+                if (apt && extractedName) {
+                  const rows = db.prepare(
+                    "SELECT id, name, vehicle_tag FROM residents WHERE TRIM(apartment) = ? COLLATE NOCASE"
+                  ).all(apt.trim());
+                  const targetName = normalizeName(extractedName);
+                  const exact = rows.filter((resident) => normalizeName(resident.name) === targetName);
+                  if (exact.length === 1) {
+                    const matched = exact[0];
+                    if (matched.vehicle_tag !== cardValue) {
+                      db.prepare('UPDATE residents SET vehicle_tag = ? WHERE id = ?').run(cardValue, matched.id);
+                      const updated = db.prepare('SELECT * FROM residents WHERE id = ?').get(matched.id);
+                      notifyRealtime('residents', 'UPDATE', updated);
+                      console.log(`Auto-synced vehicle_tag ${cardValue} to resident ${matched.name} (${apt})`);
                     }
                   }
                 }
@@ -1633,7 +1806,6 @@ export function registerControlidWebhook(app, ctx) {
               }
             }
 
-            // Não enfileiramos mais user_get_image: a portaria não guarda fotos.
           } catch (e) {
             console.error('Error in identification post-processing:', e);
           }
@@ -1676,26 +1848,45 @@ export function registerControlidWebhook(app, ctx) {
   // Chamado pelo servidor quando a tela de Dispositivos altera o cadastro:
   // invalida o cache e, ao desativar, suspende de imediato as funções do motor
   // (identificação, abertura remota e pedidos pendentes) daquele dispositivo.
-  function invalidateDeviceCaches(deviceId) {
-    if (deviceId) {
-      deviceActiveCache.delete(deviceId);
-      deviceActiveCheckedAt.delete(deviceId);
-    } else {
-      deviceActiveCache.clear();
-      deviceActiveCheckedAt.clear();
-    }
+  function invalidateDeviceCaches() {
+    deviceActiveCache.clear();
+    deviceActiveCheckedAt.clear();
+    deviceTypeCache.clear();
+    deviceRowIdCache.clear();
+    lastDeviceStatusWriteMap.clear();
+    lastConfigRefreshCheckMap.clear();
+    lastStaleSweepMap.clear();
     emptyQueueUntilMap.clear();
   }
 
-  function suspendDevice(deviceId) {
-    if (!deviceId) return;
-    invalidateDeviceCaches(deviceId);
+  function suspendDevice(deviceIdOrRow) {
+    if (!deviceIdOrRow) return;
+    const identifiers = new Set();
+    const addRow = (row) => {
+      if (!row) return;
+      for (const value of [row.id, row.serial_number, row.ip_address]) {
+        if (value) identifiers.add(String(value));
+      }
+    };
+    if (typeof deviceIdOrRow === 'object') {
+      addRow(deviceIdOrRow);
+    } else {
+      identifiers.add(String(deviceIdOrRow));
+      try {
+        addRow(findDeviceRow(db, deviceIdOrRow));
+      } catch { /* usa o identificador recebido */ }
+    }
+    if (identifiers.size === 0) return;
+    invalidateDeviceCaches();
     try {
+      const ids = [...identifiers];
+      const placeholders = ids.map(() => '?').join(',');
       const ts = now();
       db.prepare(`UPDATE facial_release_requests SET status = 'expired', resolved_at = ?
-        WHERE status = 'pending' AND device_id = ?`).run(ts, deviceId);
+        WHERE status = 'pending' AND device_id IN (${placeholders})`).run(ts, ...ids);
       db.prepare(`UPDATE push_command_queue SET status = 'error', result = ?
-        WHERE device_id = ? AND status = 'pending'`).run(JSON.stringify({ error: 'device_disabled' }), deviceId);
+        WHERE device_id IN (${placeholders}) AND status IN ('pending', 'executing')`)
+        .run(JSON.stringify({ error: 'device_disabled' }), ...ids);
     } catch (e) {
       console.error('suspendDevice error:', e);
     }

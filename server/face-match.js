@@ -121,15 +121,11 @@ async function ensureAssets(dir) {
 const normalizeDocument = (value) =>
   String(value ?? '').toUpperCase().replace(/[^0-9A-Z]/g, '');
 
-const normalizePersonName = (value) =>
-  String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
-
-// Chave estável de um visitante: documento normalizado (preferencial) ou nome.
-const visitorSubjectKey = (document, name) => {
+// Chave estável de um visitante: SEMPRE documento normalizado. Nome não é
+// identidade (homônimos abririam o portão para a pessoa errada).
+const visitorSubjectKey = (document) => {
   const doc = normalizeDocument(document);
-  if (doc.length >= 4) return `doc:${doc}`;
-  const normalizedName = normalizePersonName(name);
-  return normalizedName ? `name:${normalizedName}` : null;
+  return doc.length >= 4 ? `doc:${doc}` : null;
 };
 
 function resolveEntryPhoto(photosDir, photoUrl) {
@@ -394,16 +390,17 @@ export function createFaceEngine({ db, photosDir, logger = console }) {
   async function refreshVisitorIndex() {
     const next = new Map();
     try {
-      const rows = db.prepare(`SELECT visitor_name, visitor_document, visitor_type, photo_url, entry_time
+      const rows = db.prepare(`SELECT visitor_name, visitor_document, visitor_document_norm, visitor_type, photo_url, entry_time
         FROM access_entries
         WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
+          AND visitor_document IS NOT NULL AND TRIM(visitor_document) != ''
           AND photo_url IS NOT NULL AND photo_url != ''
         ORDER BY entry_time DESC
         LIMIT ?`).all(VISITOR_INDEX_LIMIT * 8);
 
       for (const row of rows) {
         if (next.size >= VISITOR_INDEX_LIMIT) break;
-        const subjectKey = visitorSubjectKey(row.visitor_document, row.visitor_name);
+        const subjectKey = visitorSubjectKey(row.visitor_document_norm || row.visitor_document);
         if (!subjectKey || next.has(subjectKey)) continue;
 
         const source = resolveEntryPhoto(photosDir, row.photo_url);

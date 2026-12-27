@@ -102,6 +102,24 @@ export const supabaseStorage = {
       }
     }
 
+    // Legacy stored storage URL: re-sign it so old rows keep working after
+    // /api/storage/file started requiring signatures.
+    if (data.photo_url.startsWith('/api/storage/file')) {
+      try {
+        const parsed = new URL(data.photo_url, window.location.origin);
+        const bucket = parsed.searchParams.get('bucket');
+        const path = parsed.searchParams.get('path');
+        if (bucket && path) {
+          const { data: signed } = await supabase.storage
+            .from(bucket)
+            .createSignedUrl(path, 3600);
+          if (signed?.signedUrl) return signed.signedUrl;
+        }
+      } catch {
+        /* fall back to stored value */
+      }
+    }
+
     return data.photo_url;
   },
 

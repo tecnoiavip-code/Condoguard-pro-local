@@ -23,12 +23,7 @@ export const TABLE_ALIASES: Record<string, string[]> = {
   access_entries: ['access_entries', 'accessEntries', 'entries', 'registros', 'acessos'],
   devices: ['devices', 'dispositivos', 'equipamentos'],
   controlid_config: ['controlid_config', 'controlidConfig', 'controlIdConfig'],
-  visitor_authorizations: ['visitor_authorizations', 'visitorAuthorizations', 'authorizations', 'autorizacoes'],
   blocked_visitors: ['blocked_visitors', 'blockedVisitors', 'bloqueados'],
-  announcements: ['announcements', 'comunicados', 'avisos'],
-  announcement_attachments: ['announcement_attachments', 'announcementAttachments'],
-  announcement_reads: ['announcement_reads', 'announcementReads'],
-  chat_messages: ['chat_messages', 'chatMessages', 'mensagens'],
   incidents: ['incidents', 'ocorrencias'],
   notifications: ['notifications', 'notificacoes'],
   portaria_equipment: ['portaria_equipment', 'portariaEquipment', 'equipamentosPortaria'],
@@ -103,13 +98,8 @@ export const RESTORE_ORDER = [
   'shift_equipment_checks',
   'incidents',
   'blocked_visitors',
-  'visitor_authorizations',
   'access_entries',
   'mails',
-  'announcements',
-  'announcement_attachments',
-  'announcement_reads',
-  'chat_messages',
   'notifications',
 ];
 
@@ -196,8 +186,8 @@ export async function restoreCollections(
   };
 
   // A origem costuma referenciar usuários que não existem no destino (ex.: preview web).
-  // Em vez de nular (o que viola colunas NOT NULL como notifications.user_id e
-  // announcements.created_by), reatribui ao primeiro usuário válido local.
+  // Em vez de nular (o que viola colunas NOT NULL como notifications.user_id),
+  // reatribui ao primeiro usuário válido local.
   const fallbackUserId = validUserIds.values().next().value as string | undefined;
 
   const sanitizeRow = (table: string, row: Record<string, any>) => {

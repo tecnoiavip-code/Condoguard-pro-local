@@ -3,7 +3,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import https from 'node:https';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import selfsigned from 'selfsigned';
 import {
@@ -11,7 +11,7 @@ import {
   createUser, getUserByEmail, getUserById, getUserRoles,
   seedAdmin, parseSeedFile, DATA_DIR, PHOTOS_DIR,
 } from './db.js';
-import { registerControlidWebhook, buildWebhookConfig, isFacialDevice } from './controlid-webhook.js';
+import { registerControlidWebhook, buildWebhookConfig, isFacialDevice, getWebhookSecret } from './controlid-webhook.js';
 import { createFaceEngine, getDeviceFrame } from './face-match.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -100,12 +100,15 @@ async function ensureSelfSignedCert() {
 }
 
 const KNOWN_TABLES = new Set([
-  'access_entries', 'announcement_attachments', 'announcement_reads', 'announcements',
-  'blocked_visitors', 'chat_messages', 'controlid_config', 'controlid_logs', 'devices',
+  'access_entries',
+  'blocked_visitors', 'controlid_config', 'controlid_logs', 'devices',
   'incidents', 'mails', 'notifications', 'portaria_equipment', 'profiles', 'push_command_queue',
   'push_subscriptions', 'realtime_events', 'residents', 'shift_acknowledgments', 'shift_equipment_checks', 'shifts',
-  'user_roles', 'vapid_keys', 'vehicles', 'visitor_authorizations', 'facial_release_requests',
+  'user_roles', 'vapid_keys', 'vehicles', 'facial_release_requests',
 ]);
+
+// Tabelas cujas escritas passam por rotas dedicadas (nunca pelo CRUD genérico).
+const WRITE_PROTECTED_TABLES = new Set(['push_command_queue']);
 
 const JSON_COLUMNS = {
   shifts: ['team_members'],
@@ -120,10 +123,11 @@ const BOOLEAN_COLUMNS = {
   devices: ['is_active'],
   controlid_logs: ['processed'],
   portaria_equipment: ['is_active'],
-  chat_messages: ['read'],
   notifications: ['read'],
-  visitor_authorizations: ['single_use'],
 };
+
+const normalizeDocumentValue = (value) =>
+  String(value ?? '').toUpperCase().replace(/[^0-9A-Z]/g, '');
 
 const COLUMNS = {};
 function readTableColumns(table) {
@@ -159,6 +163,10 @@ function sanitizeWrite(table, row) {
     }
     out[k] = val;
   }
+  if (table === 'access_entries' && Object.prototype.hasOwnProperty.call(out, 'visitor_document')) {
+    const norm = normalizeDocumentValue(out.visitor_document);
+    if (cols.has('visitor_document_norm')) out.visitor_document_norm = norm.length >= 4 ? norm : null;
+  }
   return out;
 }
 
@@ -174,6 +182,9 @@ function sanitizeRead(table, row) {
     if (out[k] === 1) out[k] = true;
     else if (out[k] === 0) out[k] = false;
   }
+  if (typeof out.photo_url === 'string') {
+    out.photo_url = refreshStoredPhotoUrl(out.photo_url);
+  }
   return out;
 }
 
@@ -187,10 +198,59 @@ function project(row, selectCols) {
 // ---------- Realtime (SSE) ----------
 const realtimeClients = new Set();
 
+function sessionUserFromToken(token) {
+  if (!token) return null;
+  try {
+    const session = db.prepare('SELECT * FROM auth_sessions WHERE token = ?').get(token);
+    if (!session || new Date(session.expires_at).getTime() < Date.now()) return null;
+    return getUserById(session.user_id) || null;
+  } catch {
+    return null;
+  }
+}
+
+const STAFF_ROLE_NAMES = ['admin', 'security_guard', 'receptionist'];
+
+// Filtra cada evento por papel/posse antes de enviar pelo SSE. Moradores nunca
+// recebem logs internos do leitor, fila de comandos, payloads de câmera nem
+// dados de outros moradores/apartamentos.
+function realtimeRowForClient(client, table, row) {
+  if (!row) return null;
+  const isStaff = client.roles.some((role) => STAFF_ROLE_NAMES.includes(role));
+  if (isStaff) {
+    if (table === 'notifications' || table === 'push_subscriptions') {
+      return row.user_id === client.userId ? row : null;
+    }
+    return row;
+  }
+  if (client.roles.includes('resident')) {
+    if (table === 'notifications') return row.user_id === client.userId ? row : null;
+    if (table === 'realtime_events') return row;
+    if (!client.residentId) return null;
+    if (table === 'mails') return row.resident_id === client.residentId ? row : null;
+    if (table === 'residents') return row.id === client.residentId ? row : null;
+    if (table === 'access_entries') {
+      if (row.resident_id !== client.residentId) return null;
+      const { photo_url: _photo, photo: _photo2, ...safe } = row;
+      return safe;
+    }
+    if (table === 'incidents') return row.resident_id === client.residentId ? row : null;
+    return null;
+  }
+  if (table === 'notifications') return row.user_id === client.userId ? row : null;
+  return null;
+}
+
 function notifyRealtime(table, event, newRow = null, oldRow = null) {
-  const payload = JSON.stringify({ table, event, new: newRow, old: oldRow });
-  for (const res of realtimeClients) {
-    try { res.write(`data: ${payload}\n\n`); } catch { /* ignore */ }
+  if (realtimeClients.size === 0) return;
+  for (const client of realtimeClients) {
+    try {
+      const filteredNew = newRow ? realtimeRowForClient(client, table, newRow) : null;
+      const filteredOld = oldRow ? realtimeRowForClient(client, table, oldRow) : null;
+      if (!filteredNew && !filteredOld) continue;
+      const payload = JSON.stringify({ table, event, new: filteredNew, old: filteredOld });
+      client.res.write(`data: ${payload}\n\n`);
+    } catch { /* ignore */ }
   }
 }
 
@@ -207,6 +267,18 @@ function scheduleFaceIndexRefresh() {
 }
 
 app.get('/api/realtime', (req, res) => {
+  const headerToken = (req.headers.authorization || '').startsWith('Bearer ')
+    ? String(req.headers.authorization).slice(7)
+    : null;
+  const queryToken = typeof req.query.token === 'string' ? req.query.token : null;
+  const user = sessionUserFromToken(headerToken || queryToken);
+  if (!user) return res.status(401).json({ error: { message: 'Unauthorized' } });
+  const roles = getUserRoles(user.id);
+  let residentId = null;
+  if (roles.includes('resident')) {
+    const resident = db.prepare('SELECT id FROM residents WHERE auth_user_id = ?').get(user.id);
+    residentId = resident?.id || null;
+  }
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -214,13 +286,14 @@ app.get('/api/realtime', (req, res) => {
     'X-Accel-Buffering': 'no',
   });
   res.write(': connected\n\n');
-  realtimeClients.add(res);
+  const client = { res, userId: user.id, roles, residentId };
+  realtimeClients.add(client);
   const heartbeat = setInterval(() => {
     try { res.write(': ping\n\n'); } catch { /* ignore */ }
   }, 15000);
   req.on('close', () => {
     clearInterval(heartbeat);
-    realtimeClients.delete(res);
+    realtimeClients.delete(client);
   });
 });
 
@@ -464,6 +537,10 @@ function fillDefaults(table, row) {
   if (cols.has('created_at') && !out.created_at) out.created_at = now();
   if (cols.has('updated_at') && !out.updated_at) out.updated_at = now();
   if (table === 'access_entries' && !out.entry_time) out.entry_time = now();
+  if (table === 'access_entries' && cols.has('visitor_document_norm') && out.visitor_document_norm === undefined) {
+    const norm = normalizeDocumentValue(out.visitor_document);
+    out.visitor_document_norm = norm.length >= 4 ? norm : null;
+  }
   if (table === 'mails' && !out.received_at) out.received_at = now();
   return out;
 }
@@ -478,13 +555,14 @@ function afterDevicesChanged(rows) {
     if (!row) continue;
     const inactive = row.is_active === 0 || row.is_active === '0' || row.is_active === false;
     if (!inactive) continue;
-    controlidWebhook?.suspendDevice?.(row.serial_number || row.ip_address);
+    controlidWebhook?.suspendDevice?.(row);
   }
 }
 
 app.post('/api/table/:table', authMiddleware, (req, res) => {
   const { table } = req.params;
   if (!KNOWN_TABLES.has(table)) return res.status(400).json({ data: null, error: { message: `Unknown table: ${table}` } });
+  if (WRITE_PROTECTED_TABLES.has(table)) return res.status(403).json({ data: null, error: { message: 'Escrita bloqueada: use a rota dedicada do servidor' } });
   const row = sanitizeWrite(table, fillDefaults(table, req.body.row || {}));
   try {
     const cols = Object.keys(row);
@@ -503,6 +581,7 @@ app.post('/api/table/:table', authMiddleware, (req, res) => {
 app.patch('/api/table/:table', authMiddleware, (req, res) => {
   const { table } = req.params;
   if (!KNOWN_TABLES.has(table)) return res.status(400).json({ data: null, error: { message: `Unknown table: ${table}` } });
+  if (WRITE_PROTECTED_TABLES.has(table)) return res.status(403).json({ data: null, error: { message: 'Escrita bloqueada: use a rota dedicada do servidor' } });
   const { set, filters, or } = req.body || {};
   const setRow = sanitizeWrite(table, { ...(set || {}) });
   if (Object.keys(setRow).length === 0) return res.json({ data: [], error: null });
@@ -528,6 +607,7 @@ app.patch('/api/table/:table', authMiddleware, (req, res) => {
 app.delete('/api/table/:table', authMiddleware, (req, res) => {
   const { table } = req.params;
   if (!KNOWN_TABLES.has(table)) return res.status(400).json({ data: null, error: { message: `Unknown table: ${table}` } });
+  if (WRITE_PROTECTED_TABLES.has(table)) return res.status(403).json({ data: null, error: { message: 'Escrita bloqueada: use a rota dedicada do servidor' } });
   const { filters, or } = req.body || {};
   const params = [];
   const where = buildWhere(filters || [], or || null, params);
@@ -536,7 +616,12 @@ app.delete('/api/table/:table', authMiddleware, (req, res) => {
     db.prepare(`DELETE FROM \`${table}\`${where}`).run(...params);
     oldRows.forEach(r => notifyRealtime(table, 'DELETE', null, sanitizeRead(table, r)));
     if (table === 'access_entries') scheduleFaceIndexRefresh();
-    if (table === 'devices') controlidWebhook?.invalidateDeviceCaches?.();
+    if (table === 'devices') {
+      for (const row of oldRows) {
+        controlidWebhook?.suspendDevice?.(row);
+      }
+      controlidWebhook?.invalidateDeviceCaches?.();
+    }
     res.json({ data: null, error: null });
   } catch (e) {
     res.status(400).json({ data: null, error: { message: e.message } });
@@ -546,6 +631,7 @@ app.delete('/api/table/:table', authMiddleware, (req, res) => {
 app.post('/api/table/:table/upsert', authMiddleware, (req, res) => {
   const { table } = req.params;
   if (!KNOWN_TABLES.has(table)) return res.status(400).json({ data: null, error: { message: `Unknown table: ${table}` } });
+  if (WRITE_PROTECTED_TABLES.has(table)) return res.status(403).json({ data: null, error: { message: 'Escrita bloqueada: use a rota dedicada do servidor' } });
   const { rows, onConflict } = req.body || {};
   const conflictKey = onConflict || 'id';
   if (!Array.isArray(rows)) return res.status(400).json({ data: null, error: { message: 'rows must be an array' } });
@@ -582,169 +668,91 @@ app.post('/api/table/:table/upsert', authMiddleware, (req, res) => {
   res.status(error ? 400 : 200).json({ data: inserted.map(r => sanitizeRead(table, r)), error });
 });
 
-// ---------- RPC: Convite Virtual com QR Code ----------
-const STAFF_ROLES = ['admin', 'security_guard', 'receptionist'];
+// ---------- Device command queue (server-authoritative) ----------
+const ALLOWED_DEVICE_ENDPOINTS = new Set([
+  'create_or_modify_objects',
+  'destroy_objects',
+  'create_objects',
+  'load_objects',
+  'user_get_image',
+  'user_set_image',
+  'remote_enroll',
+  'enroller_state',
+  'set_configuration',
+]);
 
-function currentUser(req) {
-  const token = getToken(req);
-  if (!token) return null;
-  const session = db.prepare('SELECT * FROM auth_sessions WHERE token = ?').get(token);
-  if (!session || new Date(session.expires_at).getTime() < Date.now()) return null;
-  return getUserById(session.user_id) || null;
+function findDeviceForCommand(deviceId) {
+  if (!deviceId) return null;
+  try {
+    return db.prepare('SELECT * FROM devices WHERE id = ? OR serial_number = ? OR ip_address = ? LIMIT 1')
+      .get(deviceId, deviceId, deviceId) || null;
+  } catch {
+    return null;
+  }
 }
 
-const todayISO = () => new Date().toISOString().slice(0, 10);
-const formatPT = (iso) => {
-  const [y, m, d] = String(iso).split('-');
-  return `${d}/${m}/${y}`;
-};
-
-function findGuestPassByToken(token) {
-  if (!token || typeof token !== 'string') return null;
-  return db.prepare(`
-    SELECT va.*, r.apartment AS resident_apartment, r.name AS resident_full_name
-      FROM visitor_authorizations va
-      LEFT JOIN residents r ON r.id = va.resident_id
-     WHERE va.qr_code_token = ? COLLATE NOCASE
-  `).get(token.trim());
+function isDeviceRowActive(row) {
+  return !!row && !(row.is_active === 0 || row.is_active === '0' || row.is_active === false);
 }
 
-// Pública (anon): o convidado que abre /convite/:token não tem sessão.
-app.post('/api/rpc/validate_guest_pass', (req, res) => {
-  const { args = {} } = req.body || {};
-  const row = findGuestPassByToken(args._token);
-  const user = currentUser(req);
-  const isStaff = !!user && getUserRoles(user.id).some(r => STAFF_ROLES.includes(r));
+function deviceCommandKey(row) {
+  return row?.serial_number || row?.ip_address || row?.id || null;
+}
 
-  if (!row) {
-    return res.json({ data: { found: false, valid: false, status: 'not_found', reason: 'Convite não encontrado' }, error: null });
+app.post('/api/device-commands', authMiddleware, (req, res) => {
+  const body = req.body || {};
+  const targetId = body.device_id || body.deviceId;
+  if (!targetId) return res.status(400).json({ data: null, error: { message: 'device_id é obrigatório' } });
+  const row = findDeviceForCommand(targetId);
+  if (!row) return res.status(404).json({ data: null, error: { message: 'Dispositivo não encontrado' } });
+  if (!isDeviceRowActive(row)) {
+    return res.status(409).json({ data: null, error: { message: 'Dispositivo desativado: funções do motor suspensas.' } });
   }
-
-  const today = todayISO();
-  const d = String(row.authorized_date || '').slice(0, 10);
-  const until = row.authorized_until ? String(row.authorized_until).slice(0, 10) : d;
-
-  let status = 'today', reason = null, valid = true;
-  const used = row.single_use === 1 && row.used_at;
-  if (row.status === 'rejected') { status = 'rejected'; reason = 'Convite rejeitado'; valid = false; }
-  else if (used) { status = 'used'; reason = 'Convite já utilizado'; valid = false; }
-  else if (today < d) { status = 'future'; reason = 'Autorizado para data futura'; valid = false; }
-  else if (today > until) { status = 'expired'; reason = 'Convite expirado'; valid = false; }
-
-  return res.json({
-    data: {
-      found: true, valid, status, reason,
-      visitor_name: row.visitor_name,
-      apartment: row.resident_apartment || null,
-      authorized_date: d,
-      authorized_until: until,
-      purpose: row.purpose || null,
-      vehicle_plate: row.vehicle_plate || null,
-      single_use: row.single_use === 1,
-      used_at: row.used_at || null,
-      entry_count: row.entry_count || 0,
-      visitor_document: isStaff ? (row.visitor_document || null) : null,
-      resident_id: isStaff ? row.resident_id : null,
-      resident_name: isStaff ? (row.resident_full_name || null) : null,
-    },
-    error: null,
-  });
+  const endpoint = String(body.endpoint || '').replace(/\.fcgi$/i, '');
+  if (!ALLOWED_DEVICE_ENDPOINTS.has(endpoint)) {
+    return res.status(400).json({ data: null, error: { message: 'Comando não permitido: ' + endpoint } });
+  }
+  const verb = String(body.verb || 'POST').toUpperCase();
+  if (verb !== 'POST' && verb !== 'GET') {
+    return res.status(400).json({ data: null, error: { message: 'Método do comando inválido' } });
+  }
+  const command = {
+    verb,
+    endpoint,
+    body: body.body ?? {},
+    contentType: body.contentType || 'application/json',
+  };
+  if (body.queryString) command.queryString = String(body.queryString);
+  const id = genId();
+  const key = deviceCommandKey(row);
+  db.prepare('INSERT INTO push_command_queue (id, command, created_at, device_id, status) VALUES (?,?,?,?,?)')
+    .run(id, JSON.stringify(command), now(), key, 'pending');
+  res.status(201).json({ data: { id, status: 'pending', device_id: key }, error: null });
 });
 
-// Pública (anon): pré-check-in do convidado (o token é a credencial do portador).
-// Troca de modo (uso único / dia todo): somente o morador responsável autenticado.
-app.post('/api/rpc/update_guest_pass', (req, res) => {
-  const { args = {} } = req.body || {};
-  const row = findGuestPassByToken(args._token);
-  if (!row) {
-    return res.json({ data: { ok: false, message: 'Convite não encontrado' }, error: null });
-  }
-
-  if (args._single_use !== null && args._single_use !== undefined) {
-    const user = currentUser(req);
-    const roles = user ? getUserRoles(user.id) : [];
-    if (!roles.includes('resident')) {
-      return res.json({ data: { ok: false, message: 'Somente o morador pode alterar o modo do convite' }, error: null });
-    }
-    const owner = db.prepare('SELECT id FROM residents WHERE id = ? AND auth_user_id = ?').get(row.resident_id, user.id);
-    if (!owner) {
-      return res.json({ data: { ok: false, message: 'Este convite não pertence ao seu apartamento' }, error: null });
-    }
-    db.prepare('UPDATE visitor_authorizations SET single_use = ?, updated_at = ? WHERE id = ?')
-      .run(args._single_use === true ? 1 : 0, now(), row.id);
-  }
-
-  if (args._vehicle_plate || args._vehicle_model) {
-    db.prepare('UPDATE visitor_authorizations SET vehicle_plate = COALESCE(?, vehicle_plate), vehicle_model = COALESCE(?, vehicle_model), updated_at = ? WHERE id = ?')
-      .run(args._vehicle_plate || null, args._vehicle_model || null, now(), row.id);
-  }
-
-  return res.json({ data: { ok: true }, error: null });
+app.post('/api/device-commands/clear', authMiddleware, (req, res) => {
+  const targetId = req.body?.device_id || req.body?.deviceId;
+  if (!targetId) return res.status(400).json({ data: null, error: { message: 'device_id é obrigatório' } });
+  const row = findDeviceForCommand(targetId);
+  if (!row) return res.status(404).json({ data: null, error: { message: 'Dispositivo não encontrado' } });
+  const key = deviceCommandKey(row);
+  const identifiers = [...new Set([key, row.id, row.serial_number, row.ip_address].filter(Boolean).map(String))];
+  const placeholders = identifiers.map(() => '?').join(',');
+  db.prepare(`UPDATE push_command_queue SET status = 'error', result = ?
+    WHERE device_id IN (${placeholders}) AND status IN ('pending', 'executing')`)
+    .run(JSON.stringify({ error: 'stale_cleanup_before_capture' }), ...identifiers);
+  res.json({ data: { ok: true }, error: null });
 });
 
-// Staff autenticado: valida em segurança, cria access_entries e notifica.
-app.post('/api/rpc/redeem_guest_pass', authMiddleware, (req, res) => {
-  const roles = getUserRoles(req.user.id);
-  if (!roles.some(r => STAFF_ROLES.includes(r))) {
-    return res.json({ data: { ok: false, message: 'Acesso negado' }, error: null });
+app.get('/api/device-commands/:id', authMiddleware, (req, res) => {
+  const row = db.prepare('SELECT id, device_id, status, result, executed_at FROM push_command_queue WHERE id = ?')
+    .get(req.params.id);
+  if (!row) return res.status(404).json({ data: null, error: { message: 'Comando não encontrado' } });
+  let result = row.result;
+  if (typeof result === 'string') {
+    try { result = JSON.parse(result); } catch { /* mantém string */ }
   }
-
-  const { args = {} } = req.body || {};
-  const row = findGuestPassByToken(args._token);
-  if (!row) return res.json({ data: { ok: false, message: 'Convite não encontrado' }, error: null });
-  if (row.status === 'rejected') return res.json({ data: { ok: false, message: 'Convite rejeitado' }, error: null });
-  if (row.single_use === 1 && row.used_at) return res.json({ data: { ok: false, message: 'Convite já utilizado' }, error: null });
-
-  const today = todayISO();
-  const d = String(row.authorized_date || '').slice(0, 10);
-  const until = row.authorized_until ? String(row.authorized_until).slice(0, 10) : d;
-  if (today < d) return res.json({ data: { ok: false, message: `Convite válido a partir de ${formatPT(d)}` }, error: null });
-  if (today > until) return res.json({ data: { ok: false, message: 'Convite expirado' }, error: null });
-
-  if (row.visitor_document) {
-    const blocked = db.prepare('SELECT id FROM blocked_visitors WHERE visitor_document = ? AND is_active = 1').get(row.visitor_document);
-    if (blocked) return res.json({ data: { ok: false, message: 'Visitante está na lista de bloqueio' }, error: null });
-  }
-
-  const entryId = genId();
-  const plate = (args._vehicle_plate && String(args._vehicle_plate).trim()) || row.vehicle_plate || null;
-  const model = (args._vehicle_model && String(args._vehicle_model).trim()) || row.vehicle_model || null;
-
-  db.prepare(`INSERT INTO access_entries (
-    id, visitor_name, visitor_document, visitor_type, resident_id, resident_name, apartment,
-    purpose, entry_time, exit_time, vehicle_plate, vehicle_model, photo_url, registered_by
-  ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-    entryId, row.visitor_name, row.visitor_document || '', 'visitor', row.resident_id || null,
-    row.resident_full_name || null, row.resident_apartment || '',
-    row.purpose || null, now(), null, plate, model, args._photo_url || null, req.user.id
-  );
-
-  db.prepare('UPDATE visitor_authorizations SET entry_count = ?, used_at = ?, status = ?, updated_at = ? WHERE id = ?')
-    .run((row.entry_count || 0) + 1, now(), row.single_use === 1 ? 'expired' : row.status, now(), row.id);
-
-  if (row.resident_id) {
-    const resident = db.prepare('SELECT auth_user_id FROM residents WHERE id = ?').get(row.resident_id);
-    if (resident && resident.auth_user_id) {
-      notifyUser(resident.auth_user_id, 'Visita autorizada chegou', `${row.visitor_name} entrou no condomínio (convite QR)`, 'visitor', entryId);
-    }
-  }
-
-  const inserted = db.prepare('SELECT * FROM access_entries WHERE id = ?').get(entryId);
-  notifyRealtime('access_entries', 'INSERT', sanitizeRead('access_entries', inserted));
-  const updatedAuth = db.prepare('SELECT * FROM visitor_authorizations WHERE id = ?').get(row.id);
-  notifyRealtime('visitor_authorizations', 'UPDATE', sanitizeRead('visitor_authorizations', updatedAuth));
-
-  return res.json({
-    data: {
-      ok: true, entry_id: entryId,
-      visitor_name: row.visitor_name,
-      visitor_document: row.visitor_document || null,
-      resident_name: row.resident_full_name || null,
-      apartment: row.resident_apartment || null,
-      vehicle_plate: plate,
-    },
-    error: null,
-  });
+  res.json({ data: { ...row, result }, error: null });
 });
 
 // ---------- RPC ----------
@@ -764,18 +772,108 @@ app.post('/api/rpc/:name', authMiddleware, (req, res) => {
 });
 
 // ---------- Storage ----------
+function isValidBucket(bucket) {
+  return typeof bucket === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(bucket);
+}
+
+function safeStoragePath(filePath) {
+  return String(filePath ?? '').replace(/\\/g, '/').replace(/\.\./g, '').replace(/^\/+/, '');
+}
+
 function bucketDir(bucket) {
-  const dir = path.join(PHOTOS_DIR, bucket);
+  if (!isValidBucket(bucket)) throw new Error('Bucket inválido');
+  const dir = path.resolve(PHOTOS_DIR, bucket);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
+function resolveStorageTarget(bucket, filePath) {
+  const base = path.resolve(bucketDir(bucket));
+  const target = path.resolve(base, safeStoragePath(filePath));
+  if (target !== base && !target.startsWith(base + path.sep)) return null;
+  return target;
+}
+
+let cachedStorageSecret = null;
+function getStorageSecret() {
+  if (process.env.PORTALGUARD_STORAGE_SECRET) return process.env.PORTALGUARD_STORAGE_SECRET;
+  if (cachedStorageSecret) return cachedStorageSecret;
+  const secretFile = path.join(DATA_DIR, 'storage-secret');
+  try {
+    if (fs.existsSync(secretFile)) {
+      const saved = fs.readFileSync(secretFile, 'utf8').trim();
+      if (saved) { cachedStorageSecret = saved; return saved; }
+    }
+  } catch { /* recria */ }
+  const secret = randomBytes(32).toString('hex');
+  try {
+    fs.mkdirSync(path.dirname(secretFile), { recursive: true });
+    fs.writeFileSync(secretFile, secret, { mode: 0o600 });
+  } catch { /* usa segredo em memória */ }
+  cachedStorageSecret = secret;
+  return secret;
+}
+
+function storageSignature(bucket, safePath, exp) {
+  return createHmac('sha256', getStorageSecret())
+    .update(`${bucket}\n${safePath}\n${exp}`)
+    .digest('hex');
+}
+
+function buildSignedStorageUrl(bucket, filePath, expiresInSeconds = 3600) {
+  const safePath = safeStoragePath(filePath);
+  const ttl = Math.max(1, Math.min(Number(expiresInSeconds) || 3600, 31536000));
+  const exp = Math.floor(Date.now() / 1000) + ttl;
+  const sig = storageSignature(bucket, safePath, exp);
+  const params = new URLSearchParams({ bucket, path: safePath, exp: String(exp), sig });
+  return `/api/storage/file?${params.toString()}`;
+}
+
+// URLs antigas gravadas no banco no formato /api/storage/file?bucket=...&path=...
+// (sem assinatura) continuam funcionando: ao ler a linha o servidor re-assina.
+function refreshStoredPhotoUrl(value, ttlSeconds = 3600) {
+  const raw = String(value ?? '');
+  if (!raw.startsWith('/api/storage/file')) return value;
+  try {
+    const parsed = new URL(raw, 'http://localhost');
+    const bucket = parsed.searchParams.get('bucket');
+    const filePath = parsed.searchParams.get('path');
+    if (!bucket || !filePath || !isValidBucket(bucket)) return value;
+    return buildSignedStorageUrl(bucket, filePath, ttlSeconds);
+  } catch {
+    return value;
+  }
+}
+
+function verifyStorageSignature(bucket, filePath, expValue, sigValue) {
+  const exp = Number.parseInt(String(expValue ?? ''), 10);
+  if (!Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) return false;
+  const expected = storageSignature(bucket, safeStoragePath(filePath), exp);
+  const provided = String(sigValue ?? '');
+  if (provided.length !== expected.length || provided.length === 0) return false;
+  try {
+    return timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+  } catch {
+    return false;
+  }
+}
+
+app.post('/api/storage/sign', authMiddleware, (req, res) => {
+  const { bucket, path: filePath, seconds } = req.body || {};
+  if (!isValidBucket(bucket) || !filePath) {
+    return res.status(400).json({ data: null, error: { message: 'bucket e path são obrigatórios' } });
+  }
+  const signedUrl = buildSignedStorageUrl(bucket, filePath, seconds);
+  res.json({ data: { signedUrl, signedURL: signedUrl }, error: null });
+});
+
 app.post('/api/storage/upload', authMiddleware, (req, res) => {
   const { bucket, path: filePath, data } = req.body || {};
   if (!bucket || !filePath || !data) return res.status(400).json({ data: null, error: { message: 'bucket, path e data são obrigatórios' } });
-  const safePath = String(filePath).replace(/\.\./g, '').replace(/^\/+/, '');
-  const dir = bucketDir(bucket);
-  const target = path.join(dir, safePath);
+  if (!isValidBucket(bucket)) return res.status(400).json({ data: null, error: { message: 'Bucket inválido' } });
+  const safePath = safeStoragePath(filePath);
+  const target = resolveStorageTarget(bucket, safePath);
+  if (!target) return res.status(400).json({ data: null, error: { message: 'Caminho inválido' } });
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const base64 = String(data).replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
   fs.writeFileSync(target, Buffer.from(base64, 'base64'));
@@ -788,9 +886,10 @@ app.post('/api/storage/upload', authMiddleware, (req, res) => {
 app.post('/api/storage/remove', authMiddleware, (req, res) => {
   const { bucket, paths } = req.body || {};
   if (!bucket || !Array.isArray(paths)) return res.status(400).json({ data: null, error: { message: 'bucket e paths são obrigatórios' } });
+  if (!isValidBucket(bucket)) return res.status(400).json({ data: null, error: { message: 'Bucket inválido' } });
   for (const p of paths) {
-    const safePath = String(p).replace(/\.\./g, '').replace(/^\/+/, '');
-    const target = path.join(bucketDir(bucket), safePath);
+    const target = resolveStorageTarget(bucket, p);
+    if (!target) continue;
     try { fs.rmSync(target, { force: true }); } catch { /* ignore */ }
   }
   res.json({ data: { message: 'removed' }, error: null });
@@ -799,8 +898,12 @@ app.post('/api/storage/remove', authMiddleware, (req, res) => {
 app.get('/api/storage/list', authMiddleware, (req, res) => {
   const { bucket, path: listPath = '' } = req.query;
   if (!bucket) return res.status(400).json({ data: null, error: { message: 'bucket é obrigatório' } });
+  if (!isValidBucket(bucket)) return res.status(400).json({ data: null, error: { message: 'Bucket inválido' } });
   const base = bucketDir(bucket);
-  const dir = path.join(base, String(listPath || ''));
+  const dir = path.resolve(base, safeStoragePath(listPath));
+  if (dir !== path.resolve(base) && !dir.startsWith(path.resolve(base) + path.sep)) {
+    return res.status(400).json({ data: null, error: { message: 'Caminho inválido' } });
+  }
   try {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     const data = entries.filter(e => e.isFile()).map(e => {
@@ -820,11 +923,14 @@ app.get('/api/storage/list', authMiddleware, (req, res) => {
 });
 
 app.get('/api/storage/file', (req, res) => {
-  const { bucket, path: filePath } = req.query;
+  const { bucket, path: filePath, exp, sig } = req.query;
   if (!bucket || !filePath) return res.status(400).json({ error: { message: 'bucket e path são obrigatórios' } });
-  const safePath = String(filePath).replace(/\.\./g, '').replace(/^\/+/, '');
-  const target = path.join(bucketDir(bucket), safePath);
-  if (!fs.existsSync(target)) return res.status(404).json({ error: { message: 'not found' } });
+  if (!isValidBucket(bucket)) return res.status(400).json({ error: { message: 'Bucket inválido' } });
+  if (!verifyStorageSignature(bucket, filePath, exp, sig)) {
+    return res.status(403).json({ error: { message: 'URL expirada ou assinatura inválida' } });
+  }
+  const target = resolveStorageTarget(bucket, filePath);
+  if (!target || !fs.existsSync(target)) return res.status(404).json({ error: { message: 'not found' } });
   // Fotos podem ser substituídas no mesmo caminho: nunca permitir cache antigo.
   res.setHeader('Cache-Control', 'no-store, max-age=0');
   res.sendFile(target);
@@ -849,17 +955,22 @@ app.post('/api/functions/controlid-webhook/push-config', authMiddleware, (req, r
   const { device_id, deviceId } = req.body || {};
   const targetDeviceId = device_id || deviceId;
   if (!targetDeviceId) return res.status(400).json({ data: { error: 'device_id é obrigatório' }, error: null });
-  const deviceRow = db.prepare('SELECT is_active FROM devices WHERE id = ? OR serial_number = ? OR ip_address = ? LIMIT 1')
-    .get(targetDeviceId, targetDeviceId, targetDeviceId);
-  if (deviceRow && (deviceRow.is_active === 0 || deviceRow.is_active === '0' || deviceRow.is_active === false)) {
+  const deviceRow = findDeviceForCommand(targetDeviceId);
+  if (!deviceRow) {
+    return res.status(404).json({ data: { error: 'Dispositivo não encontrado' }, error: null });
+  }
+  if (!isDeviceRowActive(deviceRow)) {
     return res.status(409).json({ data: { error: 'Dispositivo desativado: funções do motor suspensas.' }, error: null });
   }
-  const fullConfig = buildWebhookConfig(req, { facial: isFacialDevice(db, targetDeviceId) });
+  const key = deviceCommandKey(deviceRow);
+  const fullConfig = buildWebhookConfig(req, { facial: isFacialDevice(db, key), deviceId: key });
+  const command = { verb: 'POST', endpoint: 'set_configuration', body: fullConfig, contentType: 'application/json' };
+  const commandId = genId();
   db.prepare('INSERT INTO push_command_queue (id, command, created_at, device_id, status) VALUES (?,?,?,?,?)')
-    .run(genId(), JSON.stringify({ verb: 'POST', endpoint: 'set_configuration', body: fullConfig, contentType: 'application/json' }), now(), targetDeviceId, 'pending');
+    .run(commandId, JSON.stringify(command), now(), key, 'pending');
   db.prepare('INSERT INTO controlid_logs (id, device_id, event_type, payload, processed, received_at) VALUES (?,?,?,?,?,?)')
-    .run(genId(), targetDeviceId, 'config_push_queued', JSON.stringify({ queued_config: fullConfig }), 0, now());
-  res.json({ data: { ok: true, message: 'Configuration queued for push. Device will receive it on next poll.' }, error: null });
+    .run(genId(), key, 'config_push_queued', JSON.stringify({ queued_config: fullConfig }), 0, now());
+  res.json({ data: { ok: true, id: commandId, message: 'Configuration queued for push. Device will receive it on next poll.' }, error: null });
 });
 
 app.post('/api/functions/:name', authMiddleware, async (req, res) => {
@@ -871,12 +982,12 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
     if (name === 'device-frame') {
       const deviceId = body.device_id || body.deviceId;
       if (!deviceId) return res.status(400).json({ data: null, error: { message: 'device_id é obrigatório' } });
-      const row = db.prepare('SELECT ip_address, is_active FROM devices WHERE id = ? OR serial_number = ? OR ip_address = ? LIMIT 1')
-        .get(deviceId, deviceId, deviceId);
-      if (row && (row.is_active === 0 || row.is_active === '0' || row.is_active === false)) {
+      const row = findDeviceForCommand(deviceId);
+      if (!row) return res.status(404).json({ data: null, error: { message: 'Dispositivo não encontrado ou sem IP cadastrado.' } });
+      if (!isDeviceRowActive(row)) {
         return res.status(409).json({ data: null, error: { message: 'Dispositivo desativado: funções do motor suspensas.' } });
       }
-      const address = row?.ip_address;
+      const address = row.ip_address;
       if (!address) return res.status(404).json({ data: null, error: { message: 'Dispositivo não encontrado ou sem IP cadastrado.' } });
       const frame = await getDeviceFrame(address);
       if (!frame) return res.status(502).json({ data: null, error: { message: 'O dispositivo não retornou imagem. Verifique se está online.' } });
@@ -947,8 +1058,11 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
 
       const resolvePhotoUrl = (value) => {
         if (!value) return null;
-        if (String(value).startsWith('data:') || String(value).startsWith('/api/') || /^https?:/i.test(String(value))) return value;
-        return `/api/storage/file?bucket=entry-photos&path=${encodeURIComponent(String(value))}&v=${Date.now()}`;
+        const str = String(value);
+        if (str.startsWith('data:') || /^https?:/i.test(str)) return str;
+        if (str.startsWith('/api/storage/file')) return refreshStoredPhotoUrl(str, 300);
+        if (str.startsWith('/api/')) return str;
+        return buildSignedStorageUrl('entry-photos', str, 300);
       };
 
       if (action === 'list') {
@@ -993,21 +1107,56 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
           return res.status(409).json({ error: { message: 'Este pedido já foi resolvido' } });
         }
 
-        // Cadastro do Novo Cadastro pode já ter criado a entrada (aguardando a
-        // confirmação da portaria). Nesse caso reutilizamos o registro em vez
-        // de duplicar. Qualquer outra entrada ativa bloqueia nova liberação.
-        const subjectClause = request.visitor_document
-          ? 'lower(visitor_document) = lower(?)'
-          : 'lower(visitor_name) = lower(?)';
-        const subjectValue = request.visitor_document || request.visitor_name;
-        const pendingEntry = subjectValue
-          ? db.prepare(`SELECT * FROM access_entries
+        // O destino desta entrada vem SEMPRE do cadastro de moradores: a
+        // portaria escolhe explicitamente um morador e o servidor deriva
+        // nome/apartamento do banco. Texto livre ou colaborador é recusado.
+        if (body.apartment !== undefined || body.resident_name !== undefined) {
+          return res.status(400).json({ error: { message: 'Informe apenas resident_id: o destino é derivado do cadastro de moradores' } });
+        }
+        if (!body.resident_id) {
+          return res.status(400).json({ error: { message: 'Selecione um morador para autorizar a entrada' } });
+        }
+        const chosenResident = db.prepare('SELECT id, name, apartment, person_type FROM residents WHERE id = ?').get(body.resident_id);
+        if (!chosenResident) {
+          return res.status(400).json({ error: { message: 'Morador selecionado não encontrado' } });
+        }
+        if (chosenResident.person_type && chosenResident.person_type !== 'morador') {
+          return res.status(400).json({ error: { message: 'Selecione um morador para autorizar a entrada' } });
+        }
+        if (!String(chosenResident.apartment || '').trim()) {
+          return res.status(400).json({ error: { message: 'Morador selecionado sem apartamento cadastrado' } });
+        }
+        const residentId = chosenResident.id;
+        const residentName = chosenResident.name;
+        const apartment = chosenResident.apartment;
+
+        // Localiza a entrada pré-cadastrada pelo documento normalizado (ou
+        // nome exato quando não há documento válido). Homônimos ambíguos são
+        // recusados para não vincular a entrada à pessoa errada.
+        const subjectKeyDoc = String(request.subject_key || '').startsWith('doc:')
+          ? String(request.subject_key).slice(4)
+          : '';
+        const subjectDoc = normalizeDocumentValue(request.visitor_document || subjectKeyDoc);
+        const hasDoc = subjectDoc.length >= 4;
+        const subjectClause = hasDoc
+          ? 'visitor_document_norm = ?'
+          : 'lower(trim(visitor_name)) = lower(trim(?))';
+        const subjectValue = hasDoc ? subjectDoc : (request.visitor_name || '');
+        let pendingEntry = null;
+        if (subjectValue) {
+          const pendingRows = db.prepare(`SELECT * FROM access_entries
               WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
                 AND ${subjectClause}
                 AND exit_time IS NULL
                 AND entry_scan_at IS NULL
-              ORDER BY entry_time DESC LIMIT 1`).get(subjectValue)
-          : null;
+              ORDER BY entry_time DESC LIMIT 2`).all(subjectValue);
+          if (pendingRows.length > 1) {
+            return res.status(409).json({
+              error: { message: 'Cadastro ambíguo: mais de uma entrada pendente para esta pessoa' },
+            });
+          }
+          pendingEntry = pendingRows[0] || null;
+        }
 
         if (subjectValue) {
           const activeEntry = db.prepare(`SELECT id, visitor_name, apartment FROM access_entries
@@ -1024,44 +1173,18 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
           }
         }
 
-        const deviceRow = request.device_id
-          ? db.prepare('SELECT serial_number, ip_address FROM devices WHERE serial_number = ? OR ip_address = ? LIMIT 1').get(request.device_id, request.device_id)
-          : db.prepare("SELECT serial_number, ip_address FROM devices WHERE type = 'facial_recognition' AND is_active = 1 LIMIT 1").get();
-        const deviceId = deviceRow?.serial_number || request.device_id || null;
-
-        // A portaria pode escolher outro apartamento/morador nesta nova entrada.
-        let residentId = request.resident_id || null;
-        let residentName = request.resident_name || null;
-        let apartment = request.apartment || '';
-        if (body.resident_id) {
-          const chosenResident = db.prepare('SELECT id, name, apartment, person_type FROM residents WHERE id = ?').get(body.resident_id);
-          if (!chosenResident) {
-            return res.status(400).json({ error: { message: 'Morador selecionado não encontrado' } });
-          }
-          if (chosenResident.person_type && chosenResident.person_type !== 'morador') {
-            return res.status(400).json({ error: { message: 'Selecione um morador para autorizar a entrada' } });
-          }
-          residentId = chosenResident.id;
-          residentName = chosenResident.name;
-          apartment = chosenResident.apartment || '';
-        } else if (body.apartment) {
-          apartment = String(body.apartment);
-          residentId = null;
-          residentName = body.resident_name ? String(body.resident_name) : null;
+        // Somente dispositivo ATIVO pode receber a abertura remota.
+        let deviceRow = null;
+        if (request.device_id) {
+          deviceRow = db.prepare(
+            "SELECT id, serial_number, ip_address FROM devices WHERE (id = ? OR serial_number = ? OR ip_address = ?) AND is_active = 1 LIMIT 1"
+          ).get(request.device_id, request.device_id, request.device_id) || null;
+        } else {
+          deviceRow = db.prepare(
+            "SELECT id, serial_number, ip_address FROM devices WHERE type = 'facial_recognition' AND is_active = 1 ORDER BY created_at ASC LIMIT 1"
+          ).get() || null;
         }
-
-        if (!apartment) {
-          return res.status(400).json({ error: { message: 'Informe o apartamento desta entrada' } });
-        }
-        if (residentId && !body.resident_id) {
-          const linkedResident = db.prepare('SELECT person_type FROM residents WHERE id = ?').get(residentId);
-          if (!linkedResident) {
-            return res.status(400).json({ error: { message: 'Morador do pedido não encontrado; selecione um morador' } });
-          }
-          if (linkedResident.person_type && linkedResident.person_type !== 'morador') {
-            return res.status(400).json({ error: { message: 'O pedido está vinculado a um colaborador; selecione um morador' } });
-          }
-        }
+        const deviceId = deviceRow ? (deviceRow.serial_number || deviceRow.ip_address || deviceRow.id) : null;
 
         const entryId = pendingEntry?.id || genId();
         const relayAction = process.env.CONTROLID_RELAY_ACTION === 'door' ? 'door' : 'sec_box';
@@ -1081,12 +1204,10 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
         db.exec('BEGIN');
         try {
           if (pendingEntry) {
-            // Confirma a entrada já cadastrada pelo Novo Cadastro, atualizando
-            // o destino escolhido pela portaria e marcando a entrada como
-            // validada (a próxima leitura passa a registrar a saída).
             db.prepare(`UPDATE access_entries
               SET apartment = ?, resident_id = ?, resident_name = ?,
                   entry_time = ?, entry_scan_at = ?, auto_recognized = 1,
+                  visitor_document_norm = COALESCE(visitor_document_norm, ?),
                   notes = ?, photo_url = COALESCE(photo_url, ?)
               WHERE id = ?`).run(
               apartment,
@@ -1094,6 +1215,7 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
               residentName,
               ts,
               ts,
+              hasDoc ? subjectDoc : null,
               'Entrada confirmada pela portaria',
               request.photo_url || null,
               entryId,
@@ -1102,8 +1224,8 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
             db.prepare(`INSERT INTO access_entries (
               id, apartment, auto_recognized, badge_number, company, entry_time, entry_scan_at, exit_time,
               notes, photo_url, purpose, registered_by, resident_id, resident_name,
-              vehicle_color, vehicle_model, vehicle_plate, visitor_document, visitor_name, visitor_type
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+              vehicle_color, vehicle_model, vehicle_plate, visitor_document, visitor_document_norm, visitor_name, visitor_type
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
               entryId,
               apartment,
               1,
@@ -1122,6 +1244,7 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
               request.vehicle_model || null,
               request.vehicle_plate || null,
               request.visitor_document || '',
+              hasDoc ? subjectDoc : null,
               request.visitor_name,
               request.visitor_type || 'visitor',
             );
@@ -1183,12 +1306,33 @@ app.post('/api/admin/clear', authMiddleware, (req, res) => {
 });
 
 // ---------- Info de rede (para o configurador Control iD e acesso do morador) ----------
-app.get('/api/network-info', (req, res) => {
+app.get('/api/network-info', authMiddleware, (req, res) => {
+  const roles = getUserRoles(req.user.id);
+  if (!roles.some((role) => STAFF_ROLE_NAMES.includes(role))) {
+    return res.status(403).json({ data: null, error: { message: 'Acesso restrito à equipe da portaria' } });
+  }
   const port = Number(process.env.PORTALGUARD_PORT || process.env.PORT || 8080);
   const addresses = currentIPv4s();
   const rank = (ip) => ip.startsWith('192.168.') ? 0 : ip.startsWith('10.') ? 1 : /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 2 : 3;
   addresses.sort((a, b) => rank(a) - rank(b));
-  res.json({ data: { host: addresses[0] || '127.0.0.1', port, httpsPort: HTTPS_PORT, addresses }, error: null });
+  let devices = [];
+  try {
+    devices = db.prepare('SELECT id, ip_address, serial_number FROM devices').all().map((d) => ({
+      ip: d.ip_address,
+      deviceId: d.serial_number || d.ip_address || d.id,
+    }));
+  } catch { /* ignore */ }
+  res.json({
+    data: {
+      host: addresses[0] || '127.0.0.1',
+      port,
+      httpsPort: HTTPS_PORT,
+      addresses,
+      webhookSecret: getWebhookSecret(),
+      devices,
+    },
+    error: null,
+  });
 });
 
 // Download do certificado para instalar no celular (HTTPS fica seguro e o app

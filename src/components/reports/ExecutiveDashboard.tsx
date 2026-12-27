@@ -434,7 +434,7 @@ export const ExecutiveDashboard = ({
 
       <ChartCard
         title="Top Unidades com Maior Fluxo"
-        description="Ranking dos apartamentos com mais movimentação no período, incluindo o uso do convite QR Code."
+        description="Ranking dos apartamentos com mais movimentação no período."
       >
         {metrics.topUnits.length === 0 ? (
           <p className="py-8 text-center text-sm text-muted-foreground">Sem movimentações no período selecionado.</p>
@@ -449,7 +449,6 @@ export const ExecutiveDashboard = ({
                   <TableHead className="text-right">Acessos</TableHead>
                   <TableHead className="text-right">Entregas</TableHead>
                   <TableHead className="text-right">Encomendas</TableHead>
-                  <TableHead className="text-right">Convites QR</TableHead>
                   <TableHead className="text-right">Total</TableHead>
                 </TableRow>
               </TableHeader>
@@ -462,7 +461,6 @@ export const ExecutiveDashboard = ({
                     <TableCell className="text-right tabular-nums">{formatNumber(unit.entries)}</TableCell>
                     <TableCell className="text-right tabular-nums">{formatNumber(unit.deliveries)}</TableCell>
                     <TableCell className="text-right tabular-nums">{formatNumber(unit.mails)}</TableCell>
-                    <TableCell className="text-right tabular-nums">{formatNumber(unit.qrPasses)}</TableCell>
                     <TableCell className="text-right font-semibold tabular-nums">{formatNumber(unit.total)}</TableCell>
                   </TableRow>
                 ))}

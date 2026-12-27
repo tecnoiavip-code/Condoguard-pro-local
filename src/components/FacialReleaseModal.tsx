@@ -73,9 +73,6 @@ export const FacialReleaseModal = () => {
 
   const pending = requests.find((request) => !dismissed.has(request.id)) || null;
   const pendingId = pending?.id;
-  const pendingResidentId = pending?.resident_id;
-  const pendingApartment = pending?.apartment;
-  const pendingResidentName = pending?.resident_name;
 
   useEffect(() => {
     if (!user) return;
@@ -107,26 +104,18 @@ export const FacialReleaseModal = () => {
     }
   }, [pendingId]);
 
-  useEffect(() => {
-    if (!pendingId || selectedResidentId) return;
-    const previous = residents.find((resident) => resident.id === pendingResidentId)
-      || residents.find((resident) => resident.apartment === pendingApartment
-        && (!pendingResidentName || resident.name === pendingResidentName))
-      || residents.find((resident) => resident.apartment === pendingApartment);
-    setSelectedResidentId(previous?.id || '');
-  }, [pendingId, selectedResidentId, pendingResidentId, pendingApartment, pendingResidentName, residents]);
-
   const handleResolve = async (approve: boolean) => {
     if (!pending || busy) return;
     setBusy(true);
     try {
-      const chosen = residents.find((resident) => resident.id === selectedResidentId);
+      if (approve && !selectedResidentId) {
+        toast.error('Selecione um morador para autorizar a entrada');
+        return;
+      }
       const result = await resolveFacialRelease(
         pending.id,
         approve,
-        approve && chosen
-          ? { resident_id: chosen.id, resident_name: chosen.name, apartment: chosen.apartment }
-          : undefined,
+        approve ? { resident_id: selectedResidentId } : undefined,
       );
       if (approve && result.remote_open === false) {
         toast.warning('Acesso registrado, mas nenhum leitor ativo recebeu a abertura remota.');

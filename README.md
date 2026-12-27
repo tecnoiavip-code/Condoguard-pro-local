@@ -61,7 +61,7 @@ Para personalizar, crie um arquivo `.env.local.seed` a partir do
 
 - Banco SQLite: `data/portalguard.db`
 - Fotos/arquivos: `data/photos/` (buckets `resident-photos`, `mail-photos`,
-  `announcement-files`, `access-photos`)
+  `access-photos`)
 - Para backup/restore, copie o diretório `data/` com o servidor parado, ou use
   a exportação do painel (relatórios).
 
@@ -80,7 +80,10 @@ React (páginas/hooks)  →  fachada src/integrations/supabase/client.ts
 - As páginas continuam importando de `@/integrations/supabase/client` — a fachada
   implementa `select/insert/update/upsert/delete`, filtros (`eq/neq/gt/gte/lt/lte/
   in/is/like/ilike`), `or()`, storage, auth e canal de realtime via SSE.
-- Rota de registro do visitante externo (QR): `POST /api/external-visitor` (pública).
+- O webhook do leitor Control iD exige segredo compartilhado (`CONTROLID_WEBHOOK_SECRET`
+  ou `data/webhook-secret`) e dispositivo cadastrado/ativo.
+- Arquivos em `/api/storage/file` só são servidos por URL assinada temporária
+  (`POST /api/storage/sign`).
 
 ## 🧪 Testes
 

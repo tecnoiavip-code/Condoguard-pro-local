@@ -21,72 +21,38 @@ interface ResidentLayoutProps {
 }
 
 export interface Counts {
-  chat: number;
   notif: number;
   mails: number;
-  announcements: number;
 }
 
 const tabTitles: Record<string, string> = {
   home: 'Portal do Morador',
   mails: 'Correspondências',
-  announcements: 'Comunicados',
   visitors: 'Visitas',
-  authorizations: 'Autorizações',
-  chat: 'Chat com Portaria',
 };
 
 const ResidentLayout = ({ children, activeTab, onTabChange, counts, setCounts }: ResidentLayoutProps) => {
   const { user, isLoading } = useAuth();
   const navigate = useNavigate();
-  const prevCountsRef = useRef<Counts>({ chat: 0, notif: 0, mails: 0, announcements: 0 });
+  const prevCountsRef = useRef<Counts>({ notif: 0, mails: 0 });
   const residentIdRef = useRef<string | null>(null);
   const isFirstLoad = useRef(true);
   const suppressedKeysRef = useRef<Set<keyof Counts>>(new Set());
 
-  const totalBadge = counts.chat + counts.notif + counts.mails + counts.announcements;
+  const totalBadge = counts.notif + counts.mails;
 
-  // Suppress counts and mark as read when navigating to a tab
+  // Suppress counts when navigating to a tab (mails are status-based: viewing
+  // doesn't change status, so the badge is only hidden locally).
   useEffect(() => {
     if (!user) return;
     const tabToCountKey: Record<string, keyof Counts> = {
-      chat: 'chat',
       mails: 'mails',
-      announcements: 'announcements',
     };
     const countKey = tabToCountKey[activeTab];
     if (!countKey) return;
 
     suppressedKeysRef.current.add(countKey);
     setCounts(prev => ({ ...prev, [countKey]: 0 }));
-
-    // Mark as read in DB
-    const markRead = async () => {
-      const rid = residentIdRef.current;
-      if (countKey === 'chat' && rid) {
-        await supabase
-          .from('chat_messages')
-          .update({ read: true })
-          .eq('resident_id', rid)
-          .eq('sender_type', 'staff')
-          .eq('read', false);
-      }
-      if (countKey === 'announcements') {
-        const [{ data: allAnns }, { data: reads }] = await Promise.all([
-          supabase.from('announcements').select('id'),
-          supabase.from('announcement_reads').select('announcement_id').eq('user_id', user.id),
-        ]);
-        const readSet = new Set((reads || []).map((r: any) => r.announcement_id));
-        const unread = (allAnns || []).filter((a: any) => !readSet.has(a.id));
-        if (unread.length > 0) {
-          await supabase.from('announcement_reads').insert(
-            unread.map((a: any) => ({ announcement_id: a.id, user_id: user.id }))
-          );
-        }
-      }
-      // mails: count is status-based (pending), viewing doesn't change status - just suppress locally
-    };
-    markRead();
 
     return () => {
       // When leaving the tab, remove suppression so polling resumes normally
@@ -146,13 +112,7 @@ const ResidentLayout = ({ children, activeTab, onTabChange, counts, setCounts }:
       }
       const rid = residentIdRef.current!;
 
-      const [chatRes, notifRes, mailsRes, announcementsRes, readsRes] = await Promise.all([
-        supabase
-          .from('chat_messages')
-          .select('*', { count: 'exact', head: true })
-          .eq('resident_id', rid)
-          .eq('sender_type', 'staff')
-          .eq('read', false),
+      const [notifRes, mailsRes] = await Promise.all([
         supabase
           .from('notifications')
           .select('*', { count: 'exact', head: true })
@@ -163,33 +123,18 @@ const ResidentLayout = ({ children, activeTab, onTabChange, counts, setCounts }:
           .select('*', { count: 'exact', head: true })
           .eq('resident_id', rid)
           .eq('status', 'pending'),
-        supabase
-          .from('announcements')
-          .select('id', { count: 'exact', head: true }),
-        supabase
-          .from('announcement_reads')
-          .select('announcement_id', { count: 'exact', head: true })
-          .eq('user_id', user.id),
       ]);
 
       const newCounts: Counts = {
-        chat: chatRes.count || 0,
         notif: notifRes.count || 0,
         mails: mailsRes.count || 0,
-        announcements: Math.max(0, (announcementsRes.count || 0) - (readsRes.count || 0)),
       };
 
       const prev = prevCountsRef.current;
 
       if (!isFirstLoad.current) {
-        const total = newCounts.chat + newCounts.notif + newCounts.mails + newCounts.announcements;
+        const total = newCounts.notif + newCounts.mails;
 
-        if (newCounts.chat > prev.chat) {
-          notifyResident('Nova mensagem da portaria', 'Você recebeu uma nova mensagem no chat.', {
-            tag: 'chat-' + Date.now(),
-            totalBadge: total,
-          });
-        }
         if (newCounts.notif > prev.notif) {
           notifyResident('Nova notificação', 'Você tem uma nova notificação.', {
             tag: 'notif-' + Date.now(),
@@ -199,12 +144,6 @@ const ResidentLayout = ({ children, activeTab, onTabChange, counts, setCounts }:
         if (newCounts.mails > prev.mails) {
           notifyResident('Nova correspondência', 'Você tem uma nova encomenda ou carta na portaria.', {
             tag: 'mail-' + Date.now(),
-            totalBadge: total,
-          });
-        }
-        if (newCounts.announcements > prev.announcements) {
-          notifyResident('Novo comunicado', 'A administração publicou um novo comunicado.', {
-            tag: 'announcement-' + Date.now(),
             totalBadge: total,
           });
         }
@@ -234,7 +173,7 @@ const ResidentLayout = ({ children, activeTab, onTabChange, counts, setCounts }:
         const notif = payload.new as any;
         setCounts(prev => {
           const next = { ...prev, notif: prev.notif + 1 };
-          const total = next.chat + next.notif + next.mails + next.announcements;
+          const total = next.notif + next.mails;
           notifyResident(notif.title || 'Nova notificação', notif.body || '', {
             tag: `notif-${notif.id}`,
             totalBadge: total,
@@ -246,31 +185,10 @@ const ResidentLayout = ({ children, activeTab, onTabChange, counts, setCounts }:
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'notifications', filter: `user_id=eq.${user.id}` }, () => {
         loadCounts();
       })
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, (payload: any) => {
-        const msg = payload.new as any;
-        if (msg.sender_type === 'staff') {
-          setCounts(prev => {
-            const next = { ...prev, chat: prev.chat + 1 };
-            const total = next.chat + next.notif + next.mails + next.announcements;
-            notifyResident('Nova mensagem da portaria', msg.message?.substring(0, 100) || '', {
-              tag: `chat-${msg.id}`,
-              totalBadge: total,
-            });
-            prevCountsRef.current = next;
-            return next;
-          });
-        }
-      })
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_messages' }, () => {
-        loadCounts();
-      })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'mails' }, () => {
         loadCounts();
       })
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'mails' }, () => {
-        loadCounts();
-      })
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'announcements' }, () => {
         loadCounts();
       })
       .subscribe();

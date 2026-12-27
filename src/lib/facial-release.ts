@@ -40,9 +40,7 @@ export async function listFacialReleaseRequests(): Promise<FacialReleaseRequest[
 }
 
 export interface FacialReleaseOverride {
-  resident_id?: string;
-  resident_name?: string;
-  apartment?: string;
+  resident_id: string;
 }
 
 export async function resolveFacialRelease(

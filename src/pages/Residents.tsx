@@ -80,8 +80,8 @@ export const Residents = () => {
   const [photoSyncLoading, setPhotoSyncLoading] = useState(false);
   const [photoSyncStatus, setPhotoSyncStatus] = useState('');
 
-  const facialDevices = devices.filter(d => d.type === 'facial_recognition');
-  const tagDevices = devices.filter(d => d.type === 'vehicle_tag' || d.type === 'card_reader');
+  const facialDevices = devices.filter(d => d.type === 'facial_recognition' && d.isActive !== false);
+  const tagDevices = devices.filter(d => d.isActive !== false && (d.type === 'vehicle_tag' || d.type === 'card_reader'));
 
   const CONTRACT_TYPE_LABELS: Record<string, string> = {
     proprietario: 'Proprietário',

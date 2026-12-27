@@ -550,7 +550,7 @@ export function exportExecutiveReport({
   } else {
     autoTable(doc, {
       startY: cursor,
-      head: [['#', 'Unidade', 'Morador', 'Acessos', 'Entregas', 'Encomendas', 'Convites QR', 'Total']],
+      head: [['#', 'Unidade', 'Morador', 'Acessos', 'Entregas', 'Encomendas', 'Total']],
       body: metrics.topUnits.map((unit, index) => [
         String(index + 1),
         unit.apartment,
@@ -558,7 +558,6 @@ export function exportExecutiveReport({
         formatNumber(unit.entries),
         formatNumber(unit.deliveries),
         formatNumber(unit.mails),
-        formatNumber(unit.qrPasses),
         formatNumber(unit.total),
       ]),
       styles: { fontSize: 8, cellPadding: 2 },

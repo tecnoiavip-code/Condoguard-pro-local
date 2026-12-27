@@ -3,7 +3,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Settings as SettingsIcon, Trash2, Download, Upload, Send, FileText, FileSpreadsheet, Lock, BarChart3, Smartphone } from 'lucide-react';
-import { supabase } from '@/integrations/supabase/client';
+import { supabase, getAccessToken } from '@/integrations/supabase/client';
 import { supabaseStorage } from '@/lib/supabase-storage';
 import { useResidents } from '@/hooks/useResidents';
 import { toast } from 'sonner';
@@ -86,13 +86,19 @@ export const Settings = () => {
   const userName = user?.user_metadata?.full_name || user?.email || '';
 
   const [detectedHost, setDetectedHost] = useState('');
+  const [webhookSecret, setWebhookSecret] = useState('');
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/network-info', { headers: { Accept: 'application/json' } })
+    const token = getAccessToken();
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    fetch('/api/network-info', { headers })
       .then(r => (r.ok ? r.json() : null))
       .then(body => {
         const info = body?.data ?? body;
-        if (!cancelled && info?.host && info.port) setDetectedHost(`${info.host}:${info.port}`);
+        if (cancelled) return;
+        if (info?.host && info.port) setDetectedHost(`${info.host}:${info.port}`);
+        if (typeof info?.webhookSecret === 'string') setWebhookSecret(info.webhookSecret);
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -101,7 +107,9 @@ export const Settings = () => {
   const webhookHost = detectedHost || window.location.host || '127.0.0.1:8080';
   const webhookHostname = webhookHost.replace(/:\d+$/, '');
   const webhookPort = webhookHost.includes(':') ? webhookHost.slice(webhookHost.lastIndexOf(':') + 1) : (window.location.protocol === 'https:' ? '443' : '80');
-  const monitorPath = '/api/controlid-webhook';
+  const monitorPath = webhookSecret
+    ? `/api/controlid-webhook?secret=${encodeURIComponent(webhookSecret)}&deviceId=<serial>`
+    : '/api/controlid-webhook';
   const pushAddress = `http://${webhookHost}${monitorPath}`;
   const acceptedPushRoutes = `${monitorPath} e ${monitorPath}/push`;
 
@@ -211,12 +219,7 @@ export const Settings = () => {
     'access_entries',
     'devices',
     'controlid_config',
-    'visitor_authorizations',
     'blocked_visitors',
-    'announcements',
-    'announcement_attachments',
-    'announcement_reads',
-    'chat_messages',
     'incidents',
     'notifications',
     'portaria_equipment',
