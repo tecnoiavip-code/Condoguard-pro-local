@@ -319,9 +319,10 @@ CREATE TABLE IF NOT EXISTS facial_release_requests (
 
 CREATE INDEX IF NOT EXISTS idx_facial_release_status
   ON facial_release_requests (status, requested_at);
-CREATE INDEX IF NOT EXISTS idx_access_entries_visitor_doc_norm
-  ON access_entries (visitor_document_norm);
 `;
+
+// O indice de visitor_document_norm e criado somente depois da migracao que
+// adiciona a coluna em bancos antigos (ver bloco de migracao abaixo).
 
 db.exec(SCHEMA);
 
