@@ -13,6 +13,10 @@ import {
 } from './db.js';
 import { registerControlidWebhook, buildWebhookConfig, isFacialDevice, getWebhookSecret } from './controlid-webhook.js';
 import { createFaceEngine, getDeviceFrame } from './face-match.js';
+import { createAccessEngine } from './access-engine.js';
+import { registerDeviceGateway } from './device-gateway.js';
+import { buildOpenCommandForDevice, triggerHttpRelay } from './gate-relay.js';
+import { getDeviceProtocol, parseGateConfig } from './device-registry.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -33,10 +37,19 @@ if (faceEngine) {
   console.log('[portalguard-local] Motor facial desabilitado (PORTALGUARD_FACE_ENABLED=0)');
 }
 
+// Motor de decisão único (agnóstico de marca): adaptadores traduzem o payload de
+// cada equipamento e o motor decide com as regras do banco.
+const accessEngine = createAccessEngine({ db, now, genId, notifyRealtime });
+
 // O webhook do Control iD precisa do corpo BRUTO (JSON ou form-encoded) e roda
 // sem autenticação (o dispositivo não conhece o token). Registrado antes do
 // express.json para capturar o stream.
-const controlidWebhook = registerControlidWebhook(app, { db, now, genId, notifyRealtime, PHOTOS_DIR, faceEngine });
+const controlidWebhook = registerControlidWebhook(app, {
+  db, now, genId, notifyRealtime, PHOTOS_DIR, faceEngine, engine: accessEngine,
+});
+const deviceGateway = registerDeviceGateway(app, {
+  db, now, genId, notifyRealtime, engine: accessEngine, triggerHttpRelay,
+});
 
 app.use(express.json({ limit: '50mb' }));
 
@@ -114,6 +127,7 @@ const JSON_COLUMNS = {
   shifts: ['team_members'],
   controlid_logs: ['payload'],
   push_command_queue: ['command', 'result'],
+  devices: ['gate_config'],
 };
 
 const BOOLEAN_COLUMNS = {
@@ -590,6 +604,11 @@ function fillDefaults(table, row) {
     out.visitor_document_norm = norm.length >= 4 ? norm : null;
   }
   if (table === 'mails' && !out.received_at) out.received_at = now();
+  if (table === 'devices') {
+    if (!out.protocol) out.protocol = 'controlid_push';
+    if (!out.brand) out.brand = out.protocol === 'controlid_push' ? 'controlid' : 'generic';
+    if (!out.webhook_token) out.webhook_token = randomBytes(24).toString('hex');
+  }
   return out;
 }
 
@@ -599,6 +618,7 @@ function fillDefaults(table, row) {
 // suspensas para aquele leitor.
 function afterDevicesChanged(rows) {
   controlidWebhook?.invalidateDeviceCaches?.();
+  deviceGateway?.invalidateCaches?.();
   for (const row of rows || []) {
     if (!row) continue;
     const inactive = row.is_active === 0 || row.is_active === '0' || row.is_active === false;
@@ -675,6 +695,7 @@ app.delete('/api/table/:table', authMiddleware, (req, res) => {
         controlidWebhook?.suspendDevice?.(row);
       }
       controlidWebhook?.invalidateDeviceCaches?.();
+      deviceGateway?.invalidateCaches?.();
     }
     res.json({ data: null, error: null });
   } catch (e) {
@@ -777,6 +798,9 @@ app.post('/api/device-commands', authMiddleware, (req, res) => {
   if (!row) return res.status(404).json({ data: null, error: { message: 'Dispositivo não encontrado' } });
   if (!isDeviceRowActive(row)) {
     return res.status(409).json({ data: null, error: { message: 'Dispositivo desativado: funções do motor suspensas.' } });
+  }
+  if (getDeviceProtocol(row) !== 'controlid_push') {
+    return res.status(400).json({ data: null, error: { message: 'Este dispositivo não usa comandos Control iD PUSH' } });
   }
   const endpoint = String(body.endpoint || '').replace(/\.fcgi$/i, '');
   if (!ALLOWED_DEVICE_ENDPOINTS.has(endpoint)) {
@@ -1157,6 +1181,9 @@ app.post('/api/functions/controlid-webhook/push-config', authMiddleware, (req, r
   if (!isDeviceRowActive(deviceRow)) {
     return res.status(409).json({ data: { error: 'Dispositivo desativado: funções do motor suspensas.' }, error: null });
   }
+  if (getDeviceProtocol(deviceRow) !== 'controlid_push') {
+    return res.status(400).json({ data: { error: 'Este dispositivo não usa configuração Control iD PUSH.' }, error: null });
+  }
   const key = deviceCommandKey(deviceRow);
   const fullConfig = buildWebhookConfig(req, { facial: isFacialDevice(db, key), deviceId: key });
   const command = { verb: 'POST', endpoint: 'set_configuration', body: fullConfig, contentType: 'application/json' };
@@ -1181,6 +1208,9 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
       if (!row) return res.status(404).json({ data: null, error: { message: 'Dispositivo não encontrado ou sem IP cadastrado.' } });
       if (!isDeviceRowActive(row)) {
         return res.status(409).json({ data: null, error: { message: 'Dispositivo desativado: funções do motor suspensas.' } });
+      }
+      if (getDeviceProtocol(row) !== 'controlid_push') {
+        return res.status(400).json({ data: null, error: { message: 'Captura de frame disponível apenas para dispositivos Control iD.' } });
       }
       const address = row.ip_address;
       if (!address) return res.status(404).json({ data: null, error: { message: 'Dispositivo não encontrado ou sem IP cadastrado.' } });
@@ -1372,28 +1402,20 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
         let deviceRow = null;
         if (request.device_id) {
           deviceRow = db.prepare(
-            "SELECT id, serial_number, ip_address FROM devices WHERE (id = ? OR serial_number = ? OR ip_address = ?) AND is_active = 1 LIMIT 1"
+            "SELECT * FROM devices WHERE (id = ? OR serial_number = ? OR ip_address = ?) AND is_active = 1 LIMIT 1"
           ).get(request.device_id, request.device_id, request.device_id) || null;
         } else {
           deviceRow = db.prepare(
-            "SELECT id, serial_number, ip_address FROM devices WHERE type = 'facial_recognition' AND is_active = 1 ORDER BY created_at ASC LIMIT 1"
+            "SELECT * FROM devices WHERE type = 'facial_recognition' AND is_active = 1 ORDER BY created_at ASC LIMIT 1"
           ).get() || null;
         }
         const deviceId = deviceRow ? (deviceRow.serial_number || deviceRow.ip_address || deviceRow.id) : null;
+        const isControlidDevice = deviceRow ? getDeviceProtocol(deviceRow) === 'controlid_push' : false;
 
         const entryId = pendingEntry?.id || genId();
-        const relayAction = process.env.CONTROLID_RELAY_ACTION === 'door' ? 'door' : 'sec_box';
-        const doorCommand = {
-          verb: 'POST',
-          endpoint: 'execute_actions.fcgi',
-          body: {
-            actions: [{
-              action: relayAction,
-              parameters: relayAction === 'door' ? 'door=1' : 'id=65793, reason=1',
-            }],
-          },
-          contentType: 'application/json',
-        };
+        const doorCommand = isControlidDevice
+          ? buildOpenCommandForDevice(deviceRow, { portalId: 1, reason: 1 })
+          : null;
 
         let queued = false;
         db.exec('BEGIN');
@@ -1449,7 +1471,7 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
             SET status = 'approved', resolved_at = ?, resolved_by = ?, entry_id = ?
             WHERE id = ? AND status = 'pending'`).run(ts, req.user.id, entryId, requestId);
 
-          if (deviceId) {
+          if (deviceId && isControlidDevice && doorCommand) {
             db.prepare('INSERT INTO push_command_queue (id, command, created_at, device_id, status) VALUES (?,?,?,?,?)')
               .run(genId(), JSON.stringify(doorCommand), ts, deviceId, 'pending');
             queued = true;
@@ -1467,6 +1489,21 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
         const updatedRequest = db.prepare('SELECT * FROM facial_release_requests WHERE id = ?').get(requestId);
         notifyRealtime('facial_release_requests', 'UPDATE', updatedRequest);
 
+        // Dispositivo genérico/LPR abre por relé HTTP configurável; sem relé
+        // configurado não há como abrir remotamente.
+        let relayResult = null;
+        if (deviceRow && !isControlidDevice) {
+          relayResult = await triggerHttpRelay(deviceRow, {
+            event_source: 'facial_release',
+            credential_type: 'plate',
+            plate: request.vehicle_plate || null,
+            request_id: requestId,
+            entry_id: entryId,
+            reason: 'Liberação confirmada pela portaria',
+          });
+        }
+        const remoteOpen = queued || relayResult?.triggered === true;
+
         db.prepare('INSERT INTO controlid_logs (id, device_id, event_type, payload, processed, received_at) VALUES (?,?,?,?,?,?)')
           .run(genId(), deviceId || 'facial-release', 'facial_release', JSON.stringify({
             action: 'approve',
@@ -1477,9 +1514,10 @@ app.post('/api/functions/:name', authMiddleware, async (req, res) => {
             resolved_by: req.user.id,
             door_command: doorCommand,
             queued,
+            relay: relayResult,
           }), 1, ts);
 
-        return res.json({ ok: true, entry_id: entryId, remote_open: queued });
+        return res.json({ ok: true, entry_id: entryId, remote_open: remoteOpen });
       }
 
       return res.status(400).json({ error: { message: 'Ação inválida' } });
@@ -1512,9 +1550,16 @@ app.get('/api/network-info', authMiddleware, (req, res) => {
   addresses.sort((a, b) => rank(a) - rank(b));
   let devices = [];
   try {
-    devices = db.prepare('SELECT id, ip_address, serial_number FROM devices').all().map((d) => ({
+    devices = db.prepare('SELECT * FROM devices').all().map((d) => ({
+      id: d.id,
+      name: d.name || null,
       ip: d.ip_address,
       deviceId: d.serial_number || d.ip_address || d.id,
+      protocol: getDeviceProtocol(d),
+      brand: d.brand || null,
+      type: d.type || null,
+      webhookToken: d.webhook_token || null,
+      gateConfig: parseGateConfig(d),
     }));
   } catch { /* ignore */ }
   res.json({

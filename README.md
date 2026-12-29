@@ -103,6 +103,50 @@ npm run build       # Build de produção (TS + Vite)
 | `npm run typecheck` | `tsc --noEmit` (strict)                      |
 | `npm test`      | Vitest (unit + integração)                         |
 
+## Dispositivos multi-marca (webhook genérico, LPR e relé HTTP)
+
+O motor de acesso é único e agnóstico de marca (`server/access-engine.js`). Cada
+dispositivo cadastrado em **Configurações → Dispositivos** escolhe o protocolo:
+
+- **Control iD PUSH** (`controlid_push`): mantém a paridade atual (push queue,
+  `execute_actions.fcgi`, configuração remota, frame e sincronização de
+  faces/TAGs).
+- **Webhook HTTP genérico** (`generic_webhook`): para câmeras LPR, leitores
+  faciais, biométricos, cartão/TAG e integrações de outras marcas.
+
+Cada dispositivo recebe um **token individual** (`webhook_token`), exibido no
+card do dispositivo. O endpoint genérico aceita JSON ou form-encoded:
+
+```
+POST /api/device-events?deviceId=<serial_ou_id>&secret=<webhook_token>
+```
+
+Payloads aceitos (campos flexíveis e aliases comuns):
+
+- **Placa (LPR)**: `{ "plate": "ABC1D23" }` (também `license_plate`,
+  `vehicle_plate`, `plate_number`, ou aninhado em `data`/`lpr`/`result`).
+- **Credencial**: `{ "credential_type": "face|fingerprint|card|tag",
+  "user_id": 123, "user_name": "101 - Nome", "registration": "CPF",
+  "card_value": "000123", "confidence": 92 }`.
+- **Heartbeat**: `{ "event": "heartbeat" }`.
+
+O servidor decide com as regras do banco (morador ativo, contrato em dia,
+bloqueados, visitantes do Novo Cadastro com confirmação da portaria) e responde
+`allow: true/false`. Para acionar o portão, cada dispositivo tem seu relé
+configurável no formulário (`gate_config`):
+
+- `relay_url`, `relay_method` (`POST`/`GET`), `relay_token` (Bearer) e
+  `relay_channel` — usados por qualquer marca via HTTP.
+- Em dispositivos Control iD, `relay_action` (`sec_box`/`door`), `sec_box_id` e
+  `door_id` substituem os padrões de ambiente.
+
+Regras de LPR: placa normalizada (Mercosul/antiga) é procurada em
+`residents.vehicle_plate` e na tabela `vehicles`; placa em dois cadastros é
+ambígua e negada; contrato vencido é negado. Visita com veículo já confirmada
+registra a saída na leitura seguinte; visita pré-cadastrada gera pedido de
+liberação para a portaria. Nesta fase, a sincronização de pessoas (faces/TAGs)
+continua sendo específica do Control iD.
+
 ## Dispositivos Control iD
 
 O botão **Configurador Control iD** (Configurações → Dispositivos) baixa um HTML

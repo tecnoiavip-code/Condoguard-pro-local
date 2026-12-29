@@ -186,37 +186,55 @@ export type Database = {
       }
       devices: {
         Row: {
+          brand: string | null
+          capabilities: string | null
           created_at: string | null
+          gate_config: Json | null
           id: string
           ip_address: string | null
+          is_active: boolean | null
           last_sync: string | null
           location: string
           name: string
+          protocol: string
           serial_number: string | null
           status: string | null
           type: string | null
+          webhook_token: string | null
         }
         Insert: {
+          brand?: string | null
+          capabilities?: string | null
           created_at?: string | null
+          gate_config?: Json | null
           id?: string
           ip_address?: string | null
+          is_active?: boolean | null
           last_sync?: string | null
           location: string
           name: string
+          protocol?: string
           serial_number?: string | null
           status?: string | null
           type?: string | null
+          webhook_token?: string | null
         }
         Update: {
+          brand?: string | null
+          capabilities?: string | null
           created_at?: string | null
+          gate_config?: Json | null
           id?: string
           ip_address?: string | null
+          is_active?: boolean | null
           last_sync?: string | null
           location?: string
           name?: string
+          protocol?: string
           serial_number?: string | null
           status?: string | null
           type?: string | null
+          webhook_token?: string | null
         }
         Relationships: []
       }

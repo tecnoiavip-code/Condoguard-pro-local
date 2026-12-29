@@ -83,16 +83,29 @@ const normalizeEntry = (item: any, index: number): AccessEntry => {
   };
 };
 
-const normalizeDevice = (item: any, index: number): Device => ({
-  id: toStringValue(item?.id || item?.device_id || makeId('dev', index)),
-  name: toStringValue(item?.name || ''),
-  type: (toStringValue(item?.type || 'card_reader') as Device['type']),
-  location: toStringValue(item?.location || item?.local || ''),
-  status: (toStringValue(item?.status || 'offline') as Device['status']),
-  lastSync: toStringValue(item?.last_sync || item?.lastSync || new Date().toISOString()),
-  ipAddress: toStringValue(item?.ip_address || item?.ipAddress || ''),
-  serialNumber: toStringValue(item?.serial_number || item?.serialNumber || ''),
-});
+const normalizeDevice = (item: any, index: number): Device => {
+  const protocol = toStringValue(item?.protocol || 'controlid_push');
+  let gateConfig = item?.gate_config ?? item?.gateConfig ?? {};
+  if (typeof gateConfig === 'string') {
+    try { gateConfig = JSON.parse(gateConfig); } catch { gateConfig = {}; }
+  }
+  if (!gateConfig || typeof gateConfig !== 'object' || Array.isArray(gateConfig)) gateConfig = {};
+  return {
+    id: toStringValue(item?.id || item?.device_id || makeId('dev', index)),
+    name: toStringValue(item?.name || ''),
+    type: (toStringValue(item?.type || 'card_reader') as Device['type']),
+    location: toStringValue(item?.location || item?.local || ''),
+    status: (toStringValue(item?.status || 'offline') as Device['status']),
+    lastSync: toStringValue(item?.last_sync || item?.lastSync || new Date().toISOString()),
+    ipAddress: toStringValue(item?.ip_address || item?.ipAddress || ''),
+    serialNumber: toStringValue(item?.serial_number || item?.serialNumber || ''),
+    isActive: !(item?.is_active === false || item?.is_active === 0 || item?.is_active === '0' || item?.isActive === false),
+    protocol,
+    brand: toStringValue(item?.brand || (protocol === 'controlid_push' ? 'controlid' : 'generic')),
+    webhookToken: toStringValue(item?.webhook_token || item?.webhookToken || ''),
+    gateConfig,
+  };
+};
 
 const getCollection = (source: unknown, key: string): any[] => {
   if (!isObject(source)) return [];

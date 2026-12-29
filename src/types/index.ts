@@ -52,10 +52,21 @@ export interface AccessEntry {
   badgeNumber?: string;
 }
 
+export interface DeviceGateConfig {
+  relay_url?: string;
+  relay_method?: 'GET' | 'POST' | string;
+  relay_token?: string;
+  relay_channel?: string;
+  /** Control iD: 'sec_box' (padrão iDFace) ou 'door'. */
+  relay_action?: 'sec_box' | 'door' | string;
+  sec_box_id?: string;
+  door_id?: number | string;
+}
+
 export interface Device {
   id: string;
   name: string;
-  type: 'facial_recognition' | 'vehicle_tag' | 'card_reader';
+  type: 'facial_recognition' | 'vehicle_tag' | 'card_reader' | 'license_plate' | 'biometric';
   location: string;
   status: 'online' | 'offline';
   lastSync: string;
@@ -63,6 +74,14 @@ export interface Device {
   serialNumber?: string;
   /** Ligado/desligado do dispositivo. Desativado = não aciona relé (tag nem facial). */
   isActive?: boolean;
+  /** Protocolo de integração. Ausente em registros antigos = Control iD PUSH. */
+  protocol?: 'controlid_push' | 'generic_webhook' | string;
+  brand?: string;
+  /** Token individual do dispositivo para o webhook (gerado pelo servidor). */
+  webhookToken?: string;
+  /** Configuração de abertura: relé HTTP (qualquer marca) e ação Control iD. */
+  gateConfig?: DeviceGateConfig;
+  capabilities?: string[] | string;
 }
 
 export interface RealtimeEvent {

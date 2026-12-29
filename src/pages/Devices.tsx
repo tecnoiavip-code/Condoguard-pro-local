@@ -11,7 +11,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
-import { Wifi, WifiOff, Camera, Tag, CreditCard, Pencil, Trash2, Plus, Loader2, RefreshCw, CheckCircle2, AlertCircle, Download } from 'lucide-react';
+import { Wifi, WifiOff, Camera, Tag, CreditCard, Car, Fingerprint, Pencil, Trash2, Plus, Loader2, RefreshCw, CheckCircle2, AlertCircle, Download } from 'lucide-react';
 import { downloadControlIdUtility } from '@/lib/controlid-config-utility';
 import { Device } from '@/types';
 import { useDevices } from '@/hooks/useDevices';
@@ -64,6 +64,15 @@ export const Devices = () => {
     ipAddress: '',
     serialNumber: '',
     isActive: true,
+    protocol: 'controlid_push',
+    brand: 'controlid',
+    gateRelayUrl: '',
+    gateRelayMethod: 'POST',
+    gateRelayToken: '',
+    gateRelayChannel: '',
+    gateRelayAction: 'sec_box',
+    secBoxId: '65793',
+    doorId: '1',
   });
 
   const handleSyncAll = async () => {
@@ -145,9 +154,31 @@ export const Devices = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const existing = devices.find((d) => d.id === editingId);
+    const gateConfig: Record<string, unknown> = {};
+    if (formData.gateRelayUrl.trim()) gateConfig.relay_url = formData.gateRelayUrl.trim();
+    if (formData.gateRelayMethod) gateConfig.relay_method = formData.gateRelayMethod;
+    if (formData.gateRelayToken.trim()) gateConfig.relay_token = formData.gateRelayToken.trim();
+    if (formData.gateRelayChannel.trim()) gateConfig.relay_channel = formData.gateRelayChannel.trim();
+    if (formData.protocol === 'controlid_push') {
+      gateConfig.relay_action = formData.gateRelayAction || 'sec_box';
+      if (formData.secBoxId.trim()) gateConfig.sec_box_id = formData.secBoxId.trim();
+      if (formData.doorId.trim()) gateConfig.door_id = formData.doorId.trim();
+    }
     const deviceData: Device = {
       id: editingId || `dev_${Date.now()}`,
-      ...formData,
+      name: formData.name,
+      type: formData.type,
+      location: formData.location,
+      status: formData.status,
+      ipAddress: formData.ipAddress,
+      serialNumber: formData.serialNumber,
+      isActive: formData.isActive,
+      protocol: formData.protocol,
+      brand: formData.brand || (formData.protocol === 'controlid_push' ? 'controlid' : 'generic'),
+      webhookToken: existing?.webhookToken,
+      capabilities: existing?.capabilities,
+      gateConfig,
       lastSync: new Date().toISOString(),
     };
     const success = await saveDevice(deviceData);
@@ -156,6 +187,7 @@ export const Devices = () => {
 
   const handleEdit = (device: Device) => {
     setEditingId(device.id);
+    const gate = device.gateConfig || {};
     setFormData({
       name: device.name,
       type: device.type,
@@ -164,6 +196,15 @@ export const Devices = () => {
       ipAddress: device.ipAddress || '',
       serialNumber: device.serialNumber || '',
       isActive: device.isActive !== false,
+      protocol: device.protocol || 'controlid_push',
+      brand: device.brand || (device.protocol === 'generic_webhook' ? 'generic' : 'controlid'),
+      gateRelayUrl: String(gate.relay_url || ''),
+      gateRelayMethod: String(gate.relay_method || 'POST'),
+      gateRelayToken: String(gate.relay_token || ''),
+      gateRelayChannel: String(gate.relay_channel || ''),
+      gateRelayAction: String(gate.relay_action || 'sec_box'),
+      secBoxId: String(gate.sec_box_id || '65793'),
+      doorId: String(gate.door_id || '1'),
     });
     setShowForm(true);
   };
@@ -200,6 +241,9 @@ export const Devices = () => {
     setFormData({
       name: '', type: 'facial_recognition', location: '', status: 'online',
       ipAddress: '', serialNumber: '', isActive: true,
+      protocol: 'controlid_push', brand: 'controlid',
+      gateRelayUrl: '', gateRelayMethod: 'POST', gateRelayToken: '',
+      gateRelayChannel: '', gateRelayAction: 'sec_box', secBoxId: '65793', doorId: '1',
     });
     setShowForm(false);
   };
@@ -209,6 +253,8 @@ export const Devices = () => {
       case 'facial_recognition': return <Camera className="h-5 w-5" />;
       case 'vehicle_tag': return <Tag className="h-5 w-5" />;
       case 'card_reader': return <CreditCard className="h-5 w-5" />;
+      case 'license_plate': return <Car className="h-5 w-5" />;
+      case 'biometric': return <Fingerprint className="h-5 w-5" />;
     }
   };
 
@@ -217,7 +263,14 @@ export const Devices = () => {
       case 'facial_recognition': return 'Reconhecimento Facial';
       case 'vehicle_tag': return 'TAG Veicular';
       case 'card_reader': return 'Leitor de Cartão';
+      case 'license_plate': return 'Leitor de Placas (LPR)';
+      case 'biometric': return 'Leitor Biométrico';
     }
+  };
+
+  const getProtocolName = (protocol?: string) => {
+    if (protocol === 'generic_webhook') return 'Webhook HTTP genérico';
+    return 'Control iD PUSH';
   };
 
   const progressPct = job.total > 0 ? Math.min(100, Math.round((job.current / job.total) * 100)) : 0;
@@ -311,10 +364,42 @@ export const Devices = () => {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="facial_recognition">📷 Reconhecimento Facial</SelectItem>
+                      <SelectItem value="biometric">🫆 Leitor Biométrico</SelectItem>
                       <SelectItem value="vehicle_tag">🏷️ TAG Veicular</SelectItem>
                       <SelectItem value="card_reader">💳 Leitor de Cartão</SelectItem>
+                      <SelectItem value="license_plate">🚗 Leitor de Placas (LPR)</SelectItem>
                     </SelectContent>
                   </Select>
+                </div>
+
+                <div className="space-y-2">
+                  <Label htmlFor="protocol">Protocolo *</Label>
+                  <Select
+                    value={formData.protocol}
+                    onValueChange={(value: string) => setFormData((prev) => ({
+                      ...prev,
+                      protocol: value,
+                      brand: value === 'controlid_push' ? 'controlid' : 'generic',
+                    }))}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="controlid_push">Control iD PUSH (paridade atual)</SelectItem>
+                      <SelectItem value="generic_webhook">Webhook HTTP genérico (LPR/biometria)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-2">
+                  <Label htmlFor="brand">Marca</Label>
+                  <Input
+                    id="brand"
+                    value={formData.brand}
+                    onChange={(e) => setFormData({ ...formData, brand: e.target.value })}
+                    placeholder="controlid, generic, intelbras, dahua..."
+                  />
                 </div>
 
                 <div className="space-y-2">
@@ -365,6 +450,96 @@ export const Devices = () => {
                 </div>
               </div>
 
+              <div className="rounded-lg border p-4 space-y-3">
+                <div>
+                  <p className="text-sm font-medium">Abertura do portão / relé</p>
+                  <p className="text-xs text-muted-foreground">
+                    Relé HTTP configurável por dispositivo (qualquer marca). Para Control iD, o padrão continua sendo SecBox id=65793.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <Label htmlFor="gateRelayUrl">URL do relé HTTP</Label>
+                    <Input
+                      id="gateRelayUrl"
+                      value={formData.gateRelayUrl}
+                      onChange={(e) => setFormData({ ...formData, gateRelayUrl: e.target.value })}
+                      placeholder="http://192.168.1.50/relay/open"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="gateRelayMethod">Método do relé</Label>
+                    <Select
+                      value={formData.gateRelayMethod}
+                      onValueChange={(value: string) => setFormData({ ...formData, gateRelayMethod: value })}
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="POST">POST</SelectItem>
+                        <SelectItem value="GET">GET</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="gateRelayToken">Token do relé (Bearer)</Label>
+                    <Input
+                      id="gateRelayToken"
+                      value={formData.gateRelayToken}
+                      onChange={(e) => setFormData({ ...formData, gateRelayToken: e.target.value })}
+                      placeholder="opcional"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="gateRelayChannel">Canal / porta do relé</Label>
+                    <Input
+                      id="gateRelayChannel"
+                      value={formData.gateRelayChannel}
+                      onChange={(e) => setFormData({ ...formData, gateRelayChannel: e.target.value })}
+                      placeholder="ex: 1"
+                    />
+                  </div>
+                  {formData.protocol === 'controlid_push' && (
+                    <>
+                      <div className="space-y-2">
+                        <Label htmlFor="gateRelayAction">Ação Control iD</Label>
+                        <Select
+                          value={formData.gateRelayAction}
+                          onValueChange={(value: string) => setFormData({ ...formData, gateRelayAction: value })}
+                        >
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="sec_box">SecBox</SelectItem>
+                            <SelectItem value="door">Porta (door)</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="secBoxId">ID do SecBox</Label>
+                        <Input
+                          id="secBoxId"
+                          value={formData.secBoxId}
+                          onChange={(e) => setFormData({ ...formData, secBoxId: e.target.value })}
+                          placeholder="65793"
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="doorId">ID da porta (door)</Label>
+                        <Input
+                          id="doorId"
+                          value={formData.doorId}
+                          onChange={(e) => setFormData({ ...formData, doorId: e.target.value })}
+                          placeholder="1"
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+
               <div className="flex space-x-2">
                 <Button type="submit" className="flex-1">
                   {editingId ? 'Salvar Alterações' : 'Cadastrar Dispositivo'}
@@ -406,6 +581,7 @@ export const Devices = () => {
                     <div>
                       <CardTitle className="text-lg">{device.name}</CardTitle>
                       <p className="text-xs text-muted-foreground">{getDeviceTypeName(device.type)}</p>
+                      <p className="text-[11px] text-muted-foreground">{getProtocolName(device.protocol)}{device.brand ? ` · ${device.brand}` : ''}</p>
                     </div>
                   </div>
                   {device.isActive === false ? (
@@ -445,7 +621,33 @@ export const Devices = () => {
                     <span className="text-muted-foreground">Última Sync:</span>
                     <span className="text-xs">{new Date(device.lastSync).toLocaleString('pt-BR')}</span>
                   </div>
+                  {device.gateConfig?.relay_url && (
+                    <div className="flex justify-between gap-2">
+                      <span className="text-muted-foreground">Relé HTTP:</span>
+                      <span className="font-mono text-[10px] truncate" title={String(device.gateConfig.relay_url)}>
+                        {String(device.gateConfig.relay_url)}
+                      </span>
+                    </div>
+                  )}
                 </div>
+
+                {(device.webhookToken || device.protocol === 'generic_webhook') && (
+                  <div className="rounded-md bg-muted p-2 text-[10px] space-y-1">
+                    <div className="font-medium text-xs">
+                      {device.protocol === 'generic_webhook' ? 'Webhook genérico / LPR' : 'Token do dispositivo'}
+                    </div>
+                    {device.protocol === 'generic_webhook' && (
+                      <div className="break-all font-mono">
+                        {typeof window !== 'undefined' ? window.location.origin : ''}/api/device-events?deviceId={encodeURIComponent(device.serialNumber || device.id)}
+                      </div>
+                    )}
+                    {device.webhookToken && (
+                      <div className="break-all font-mono text-muted-foreground">
+                        secret={device.webhookToken}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="flex gap-2 pt-2 flex-wrap">
                   <Button

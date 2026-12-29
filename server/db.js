@@ -133,7 +133,12 @@ CREATE TABLE IF NOT EXISTS devices (
   serial_number TEXT,
   status TEXT,
   type TEXT,
-  is_active INTEGER NOT NULL DEFAULT 1
+  is_active INTEGER NOT NULL DEFAULT 1,
+  protocol TEXT NOT NULL DEFAULT 'controlid_push',
+  brand TEXT,
+  webhook_token TEXT,
+  gate_config TEXT,
+  capabilities TEXT
 );
 
 CREATE TABLE IF NOT EXISTS controlid_config (
@@ -370,6 +375,21 @@ db.prepare('UPDATE access_entries SET entry_time = COALESCE(exit_time, ?) WHERE 
 const deviceCols = new Set(db.prepare('PRAGMA table_info(devices)').all().map(c => c.name));
 if (!deviceCols.has('is_active')) db.exec('ALTER TABLE devices ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
 db.prepare('UPDATE devices SET is_active = 1 WHERE is_active IS NULL').run();
+
+// Migração multi-marca: protocolo/brand/token individual/configuração de relé.
+// Dispositivos existentes são Control iD Push (comportamento anterior mantido).
+if (!deviceCols.has('protocol')) db.exec("ALTER TABLE devices ADD COLUMN protocol TEXT DEFAULT 'controlid_push'");
+if (!deviceCols.has('brand')) db.exec('ALTER TABLE devices ADD COLUMN brand TEXT');
+if (!deviceCols.has('webhook_token')) db.exec('ALTER TABLE devices ADD COLUMN webhook_token TEXT');
+if (!deviceCols.has('gate_config')) db.exec('ALTER TABLE devices ADD COLUMN gate_config TEXT');
+if (!deviceCols.has('capabilities')) db.exec('ALTER TABLE devices ADD COLUMN capabilities TEXT');
+db.prepare("UPDATE devices SET protocol = 'controlid_push' WHERE protocol IS NULL OR trim(protocol) = ''").run();
+db.prepare("UPDATE devices SET brand = 'controlid' WHERE (brand IS NULL OR trim(brand) = '') AND protocol = 'controlid_push'").run();
+{
+  const rows = db.prepare("SELECT id FROM devices WHERE webhook_token IS NULL OR trim(webhook_token) = ''").all();
+  const upd = db.prepare('UPDATE devices SET webhook_token = ? WHERE id = ?');
+  for (const row of rows) upd.run(randomBytes(24).toString('hex'), row.id);
+}
 
 export function hashPassword(password) {
   const salt = randomBytes(16).toString('hex');

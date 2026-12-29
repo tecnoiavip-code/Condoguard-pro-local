@@ -20,10 +20,29 @@ function isDeviceActive(device: Device): boolean {
   return device.isActive !== false;
 }
 
+// Sincronização de pessoas (faces/TAGs) e comandos PUSH são específicos do
+// Control iD nesta fase. Dispositivos genéricos/LPR aparecem na tela, mas não
+// entram nas operações do Control iD. Registros antigos sem protocolo são
+// tratados como Control iD.
+export function isControlIdDevice(device: Device): boolean {
+  return !device.protocol || device.protocol === 'controlid_push';
+}
+
 function assertDeviceActive(device: Device): void {
   if (!isDeviceActive(device)) {
     throw new Error('Dispositivo desativado: funções do motor suspensas.');
   }
+}
+
+function assertControlIdDevice(device: Device): void {
+  if (!isControlIdDevice(device)) {
+    throw new Error('Dispositivo não usa o protocolo Control iD PUSH.');
+  }
+}
+
+function assertPushCapable(device: Device): void {
+  assertDeviceActive(device);
+  assertControlIdDevice(device);
 }
 
 /**
@@ -167,7 +186,7 @@ export async function capturePhotoFromDevice(
   signal?: AbortSignal,
   personInfo?: CapturePersonInfo
 ): Promise<string | null> {
-  assertDeviceActive(device);
+  assertPushCapable(device);
   const serial = getDeviceSerial(device);
   if (!serial) throw new Error('Dispositivo sem número de série configurado.');
 
@@ -298,7 +317,7 @@ export async function capturePhotoFromDevice(
  * capture the photo without touching the device.
  */
 export async function fetchDeviceFrame(device: Device): Promise<string | null> {
-  assertDeviceActive(device);
+  assertPushCapable(device);
   const deviceId = getDeviceSerial(device) || device.id;
   const { data, error } = await supabase.functions.invoke('device-frame', {
     method: 'POST',
@@ -316,7 +335,7 @@ export async function syncTagsFromDevice(
   device: Device,
   onStatus: (msg: string) => void
 ): Promise<Array<{ value: string; userId?: number; userName?: string }>> {
-  assertDeviceActive(device);
+  assertPushCapable(device);
   const serial = getDeviceSerial(device);
   if (!serial) throw new Error('Dispositivo sem número de série configurado.');
 
@@ -358,7 +377,7 @@ export async function syncPhotosFromDevices(
   residents: Resident[],
   onProgress: (msg: string, current: number, total: number) => void
 ): Promise<{ synced: number; skipped: number; errors: number }> {
-  const facialDevices = devices.filter(d => d.type === 'facial_recognition' && isDeviceActive(d));
+  const facialDevices = devices.filter(d => d.type === 'facial_recognition' && isDeviceActive(d) && isControlIdDevice(d));
   if (facialDevices.length === 0) throw new Error('Nenhum dispositivo facial ativo cadastrado.');
 
   const normalizeStr = (s: string) =>
@@ -480,7 +499,7 @@ export async function syncBiometricToAllDevices(
   photoBase64: string,
   onProgress?: (msg: string, current: number, total: number) => void
 ): Promise<{ synced: number; errors: number; details: string[] }> {
-  facialDevices = facialDevices.filter(isDeviceActive);
+  facialDevices = facialDevices.filter((d) => isDeviceActive(d) && isControlIdDevice(d));
   if (facialDevices.length === 0) {
     return { synced: 0, errors: 0, details: ['Nenhum dispositivo facial ativo cadastrado.'] };
   }
@@ -559,7 +578,7 @@ export async function syncTagToAllDevices(
   onProgress?: (msg: string, current: number, total: number) => void
 ): Promise<{ synced: number; errors: number; details: string[] }> {
   const targetDevices = devices.filter(
-    (d) => isDeviceActive(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
+    (d) => isDeviceActive(d) && isControlIdDevice(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
   );
   if (targetDevices.length === 0 || !tagValue) {
     return { synced: 0, errors: 0, details: [] };
@@ -627,7 +646,7 @@ export async function removeUserFromAllDevices(
   onProgress?: (msg: string, current: number, total: number) => void
 ): Promise<{ removed: number; errors: number; details: string[] }> {
   const targetDevices = devices.filter(
-    (d) => isDeviceActive(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
+    (d) => isDeviceActive(d) && isControlIdDevice(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
   );
   if (targetDevices.length === 0) {
     return { removed: 0, errors: 0, details: [] };
@@ -682,7 +701,7 @@ export async function reconcileFromDevices(
   onProgress: (msg: string, current: number, total: number) => void
 ): Promise<{ photosAdded: number; tagsAdded: number; skipped: number; errors: number }> {
   const targetDevices = devices.filter(
-    (d) => isDeviceActive(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
+    (d) => isDeviceActive(d) && isControlIdDevice(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
   );
   if (targetDevices.length === 0) {
     throw new Error('Nenhum dispositivo facial/tag ativo cadastrado.');
@@ -815,7 +834,7 @@ export async function pushConfigToAllDevices(
   devices: Device[],
   onProgress?: (msg: string, current: number, total: number) => void
 ): Promise<{ success: number; errors: number }> {
-  const targets = devices.filter((d) => d.serialNumber && isDeviceActive(d));
+  const targets = devices.filter((d) => d.serialNumber && isDeviceActive(d) && isControlIdDevice(d));
   let success = 0;
   let errors = 0;
 
@@ -848,9 +867,9 @@ export async function syncAllResidentsToDevices(
   getResidentPhoto: (residentId: string) => Promise<string | null>,
   onProgress?: (msg: string, current: number, total: number) => void
 ): Promise<{ photosSynced: number; tagsSynced: number; skipped: number; errors: number }> {
-  const facialDevices = devices.filter((d) => d.type === 'facial_recognition' && isDeviceActive(d));
+  const facialDevices = devices.filter((d) => d.type === 'facial_recognition' && isDeviceActive(d) && isControlIdDevice(d));
   const allTargets = devices.filter(
-    (d) => isDeviceActive(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
+    (d) => isDeviceActive(d) && isControlIdDevice(d) && (d.type === 'facial_recognition' || d.type === 'vehicle_tag')
   );
   if (allTargets.length === 0) {
     return { photosSynced: 0, tagsSynced: 0, skipped: 0, errors: 0 };

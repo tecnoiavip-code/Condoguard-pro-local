@@ -8,7 +8,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import {
+  createAccessEngine, normalizeName, splitDeviceUserName, normalizeDocument, hardwareIdFor,
+} from './access-engine.js';
+import {
+  detectEventType, extractDeviceId, buildIdentificationActions,
+} from './device-adapters/controlid.js';
+import {
+  findDeviceRow, isDeviceRowActive as isRowActive, deviceQueueKey, safeSecretEqual, getDeviceProtocol,
+} from './device-registry.js';
 
 const corsHeaders = {
   'Cache-Control': 'no-store',
@@ -140,30 +149,6 @@ export function getWebhookSecret() {
   return secret;
 }
 
-function safeSecretEqual(provided, expected) {
-  const a = Buffer.from(String(provided ?? ''));
-  const b = Buffer.from(String(expected ?? ''));
-  return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
-}
-
-function findDeviceRow(db, identifier) {
-  if (!identifier) return null;
-  try {
-    return db.prepare('SELECT * FROM devices WHERE id = ? OR serial_number = ? OR ip_address = ? LIMIT 1')
-      .get(identifier, identifier, identifier) || null;
-  } catch {
-    return null;
-  }
-}
-
-function isRowActive(row) {
-  return !!row && !(row.is_active === 0 || row.is_active === '0' || row.is_active === false);
-}
-
-function deviceQueueKey(row) {
-  return row?.serial_number || row?.ip_address || row?.id || null;
-}
-
 export function buildWebhookConfig(req, { facial = false, deviceId = null } = {}) {
   const { host, port } = parseHost(req);
   const deviceParam = deviceId ? `&deviceId=${encodeURIComponent(deviceId)}` : '';
@@ -213,87 +198,10 @@ export function isFacialDevice(db, deviceId) {
   }
 }
 
-function detectEventType(urlPath, payload) {
-  const path = String(urlPath).toLowerCase();
-
-  if (path.includes('/push-config')) return 'push_config';
-  if (path.includes('/send-config')) return 'send_config';
-
-  if (path.includes('/push/result') || path.endsWith('/result')) return 'push_result';
-  if (path.includes('device_is_alive.fcgi') || path.includes('/device_is_alive')) return 'device_is_alive';
-  if (path.includes('identification_event.fcgi') || path.includes('new_user_identified.fcgi')) return 'identification_event';
-  if (path.includes('session_is_valid.fcgi')) return 'session_is_valid';
-
-  if ((path.includes('/push') || path.endsWith('/controlid-webhook')) && payload?.access_logs !== undefined) {
-    return 'device_is_alive';
-  }
-
-  if (payload && typeof payload === 'object') {
-    const hasEvent = payload.event !== undefined;
-    const hasUserId = payload.user_id !== undefined;
-    const hasUserName = payload.user_name !== undefined || payload.name !== undefined;
-    const hasPortal = payload.portal_id !== undefined;
-    if (hasEvent && (hasUserId || hasUserName || hasPortal)) {
-      return 'identification_event';
-    }
-  }
-
-  if (path.endsWith('/push') || (path.includes('/push') && !path.includes('.fcgi'))) {
-    return 'push_request';
-  }
-
-  if (path.endsWith('/controlid-webhook') || path.endsWith('/controlid-webhook/')) {
-    return 'push_request';
-  }
-
-  if (path.includes('/dao')) return 'dao';
-  if (path.includes('/operation_mode')) return 'operation_mode';
-  if (path.includes('/door')) return 'door';
-  if (path.includes('/catra_event')) return 'catra_event';
-  if (path.includes('/access_photo')) return 'access_photo';
-
-  if (payload?.object_changes) return 'dao';
-  if (payload?.access_logs !== undefined) return 'device_is_alive';
-  if (payload?.operation_mode) return 'operation_mode';
-  if (payload?.door) return 'door';
-  if (payload?.access_photo) return 'access_photo';
-  if (payload?.event) return 'catra_event';
-
-  return 'unknown';
-}
-
-function extractDeviceId(urlPath, query, payload, req) {
-  if (payload?.device_id) return sanitizeString(payload.device_id, 100);
-  if (payload?.deviceId) return sanitizeString(payload.deviceId, 100);
-  if (payload?.serial) return sanitizeString(payload.serial, 100);
-
-  const qDeviceId = query.deviceId || query.device_id;
-  if (qDeviceId) return sanitizeString(qDeviceId, 100);
-
-  const hDeviceId = req.headers['x-device-id'];
-  if (hDeviceId) return sanitizeString(hDeviceId, 100);
-
-  return '';
-}
-
-function buildIdentificationActions(payload) {
-  const portalId = Number.parseInt(String(payload?.portal_id ?? '1'), 10);
-  const resolvedPortal = Number.isFinite(portalId) && portalId > 0 ? portalId : 1;
-  const relayAction = process.env.CONTROLID_RELAY_ACTION === 'door' ? 'door' : 'sec_box';
-
-  // O iDFace desta instalação não aceita a ação `door` (retorna "Invalid
-  // command: door"); o portão é acionado pelo SecBox (id=65793). A escolha
-  // continua vindo de CONTROLID_RELAY_ACTION para outros modelos.
-  return [{
-    action: relayAction,
-    parameters: relayAction === 'door' ? `door=${resolvedPortal}` : 'id=65793, reason=1',
-  }];
-}
-
 // Só é chamada quando o motor central autorizou. A decisão do banco é a juíza:
 // um morador encontrado (por TAG/vehicle_tag ou por nome) é liberado mesmo que o
 // equipamento tenha enviado event 3 (TAG não gravada na memória do leitor).
-function buildIdentificationResponse(payload, urlPath, deviceType, decision) {
+function buildIdentificationResponse(payload, urlPath, deviceType, decision, deviceRow = null) {
   const userId = Number.parseInt(String(payload?.user_id ?? '0'), 10);
   const resolvedUserId = Number.parseInt(String(decision?.resolved_user_id ?? '0'), 10);
   const portalId = Number.parseInt(String(payload?.portal_id ?? '1'), 10);
@@ -314,342 +222,12 @@ function buildIdentificationResponse(payload, urlPath, deviceType, decision) {
     user_image: payload?.user_has_image === 1 || payload?.user_has_image === '1'
       || payload?.user_has_image === true || payload?.user_has_image === 'true',
     portal_id: resolvedPortal,
-    actions: buildIdentificationActions(payload),
+    actions: buildIdentificationActions(deviceRow, { portalId: resolvedPortal }),
   };
 
   const shouldWrapResult = String(urlPath).toLowerCase().includes('.fcgi');
   return shouldWrapResult ? { result } : result;
 }
-
-// ============= CENTRAL ACCESS DECISION ENGINE =============
-// The database is the judge. If the DB doesn't answer within the budget, we
-// fall back to the device decision (hybrid contingency) so the gate never hangs.
-const DECISION_TIMEOUT_MS = 1500; // Reduzido para acelerar liberação facial (era 2500ms)
-
-const normalizeName = (value) =>
-  String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
-
-// O leitor grava o nome como "<apartamento> - <pessoa>". O apartamento pode ser
-// "101" ou "SALINAS 97", então não dá para assumir que começa com número.
-const splitDeviceUserName = (value) => {
-  const text = String(value ?? '').trim();
-  const match = text.match(/\s[-–—]\s/);
-  if (!match || match.index === undefined || match.index <= 0) {
-    return { apartment: '', name: text };
-  }
-  return {
-    apartment: text.slice(0, match.index).trim(),
-    name: text.slice(match.index + match[0].length).trim(),
-  };
-};
-
-const VISITOR_ACCESS_TYPES = ['visitor', 'service_provider', 'delivery'];
-const normalizeDocument = (value) =>
-  String(value ?? '').toUpperCase().replace(/[^0-9A-Z]/g, '');
-const hardwareIdFor = (value) => {
-  let hash = 0;
-  const str = String(value ?? '');
-  for (let i = 0; i < str.length; i++) hash = (hash * 31 + str.charCodeAt(i)) | 0;
-  return Math.abs(hash);
-};
-
-// O motor do PortalGuard é a ÚNICA autoridade de liberação. O equipamento
-// identifica (com prova de vida, no iDFace) e pergunta; quem concede ou nega é
-// o servidor, com as regras do banco. Por padrão, um usuário que existe apenas
-// no equipamento NÃO é liberado (antes ele abria o portão sem passar pelo
-// motor). Para voltar ao comportamento antigo: PORTALGUARD_ALLOW_DEVICE_LOCAL_USERS=1.
-const ALLOW_DEVICE_LOCAL_USERS =
-  process.env.PORTALGUARD_ALLOW_DEVICE_LOCAL_USERS === '1';
-// Se o banco não responder dentro do tempo, negar é o padrão (o motor decide).
-// PORTALGUARD_ACCESS_FAIL_OPEN=1 restaura a liberação de emergência.
-const ACCESS_FAIL_OPEN = process.env.PORTALGUARD_ACCESS_FAIL_OPEN === '1';
-
-// O cadastro grava o morador no iDFace com id = |hashCode(resident.id)|.
-// Mapear o user_id devolvido pelo equipamento direto para o morador evita
-// depender do nome (homônimos, nome editado, acento) e é mais preciso.
-const findResidentByDeviceUserId = (db, deviceUserId) => {
-  const uid = Number(deviceUserId) || 0;
-  if (!uid) return null;
-  try {
-    const rows = db.prepare(
-      'SELECT id, name, apartment, contract_type, contract_end_date, person_type, vehicle_tag FROM residents',
-    ).all();
-    return rows.find((row) => hardwareIdFor(row.id) === uid) || null;
-  } catch {
-    return null;
-  }
-};
-// Identidade de visitante é SEMPRE pelo documento normalizado. Nome não é
-// chave de identidade: homônimos poderiam abrir o portão para a pessoa errada.
-const visitorSubjectKey = (document) => {
-  const doc = normalizeDocument(document);
-  return doc.length >= 4 ? `doc:${doc}` : null;
-};
-const storedPhotoUrl = (value) => {
-  const url = String(value || '');
-  return url.startsWith('data:') ? null : (url || null);
-};
-const visitorSubjectFromEntry = (row) => {
-  const subjectKey = visitorSubjectKey(row.visitor_document);
-  if (!subjectKey) return null;
-  return {
-    subjectKey,
-    entryId: row.id || null,
-    name: row.visitor_name,
-    document: row.visitor_document,
-    visitorType: row.visitor_type,
-    photoUrl: row.photo_url || null,
-  };
-};
-const sameVisitorSubject = (entry, subject) => {
-  if (!subject?.subjectKey) return false;
-  return visitorSubjectKey(entry.visitor_document) === subject.subjectKey;
-};
-
-const latestVisitorEntryByDocument = (db, document) => {
-  const norm = normalizeDocument(document);
-  if (norm.length < 4) return null;
-  try {
-    return db.prepare(`SELECT id, visitor_name, visitor_document, visitor_type, photo_url, entry_time
-      FROM access_entries
-      WHERE visitor_document_norm = ?
-        AND visitor_type IN ('visitor', 'service_provider', 'delivery')
-      ORDER BY entry_time DESC
-      LIMIT 1`).get(norm) || null;
-  } catch {
-    return null;
-  }
-};
-
-// Procura um cadastro do Novo Cadastro pelo que o equipamento enviou. O leitor
-// pode mandar o documento em `registration`, o id interno (hash de `sp-<doc>`)
-// ou apenas o nome. Busca por nome é exata e rejeita homônimos ambíguos.
-const findVisitorSubject = (db, { registration, userName, userId }) => {
-  const reg = normalizeDocument(registration);
-  const rawName = splitDeviceUserName(userName).name || String(userName || '').trim();
-  const name = normalizeName(rawName);
-  const uid = Number(userId) || 0;
-  if (!reg && !name && !uid) return null;
-
-  if (reg.length >= 4) {
-    const row = latestVisitorEntryByDocument(db, reg);
-    if (row) return visitorSubjectFromEntry(row);
-  }
-
-  if (uid > 0) {
-    try {
-      const docs = db.prepare(`SELECT visitor_document, MAX(entry_time) AS last_entry
-        FROM access_entries
-        WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
-          AND visitor_document IS NOT NULL AND trim(visitor_document) != ''
-        GROUP BY visitor_document
-        ORDER BY last_entry DESC`).all();
-      const match = docs.find((row) => {
-        if (!visitorSubjectKey(row.visitor_document)) return false;
-        const raw = String(row.visitor_document);
-        const norm = normalizeDocument(raw);
-        return hardwareIdFor(`sp-${raw}`) === uid
-          || (norm && hardwareIdFor(`sp-${norm}`) === uid);
-      });
-      if (match) {
-        const row = latestVisitorEntryByDocument(db, match.visitor_document);
-        if (row) return visitorSubjectFromEntry(row);
-      }
-    } catch { /* segue sem uid */ }
-  }
-
-  if (name) {
-    let rows = [];
-    try {
-      rows = db.prepare(`SELECT id, visitor_name, visitor_document, visitor_type, photo_url, entry_time
-        FROM access_entries
-        WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
-          AND lower(trim(visitor_name)) = lower(trim(?))
-        ORDER BY entry_time DESC`).all(rawName);
-    } catch { rows = []; }
-    if (rows.length === 0) {
-      try {
-        const distinctNames = db.prepare(`SELECT DISTINCT visitor_name FROM access_entries
-          WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
-            AND visitor_name IS NOT NULL AND trim(visitor_name) != ''`).all();
-        for (const entry of distinctNames) {
-          if (normalizeName(entry.visitor_name) !== name) continue;
-          const found = db.prepare(`SELECT id, visitor_name, visitor_document, visitor_type, photo_url, entry_time
-            FROM access_entries
-            WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
-              AND visitor_name = ?
-            ORDER BY entry_time DESC`).all(entry.visitor_name);
-          rows.push(...found);
-        }
-        rows.sort((a, b) => String(b.entry_time || '').localeCompare(String(a.entry_time || '')));
-      } catch { /* segue sem nome */ }
-    }
-    const candidates = rows.filter((row) => visitorSubjectKey(row.visitor_document));
-    if (candidates.length > 0) {
-      const uniqueKeys = new Set(candidates.map((row) => visitorSubjectKey(row.visitor_document)));
-      if (uniqueKeys.size > 1) return { ambiguous: true, name: rawName };
-      return visitorSubjectFromEntry(candidates[0]);
-    }
-  }
-  return null;
-};
-
-const evaluateCentralAccess = async (db, payload) => {
-  const work = (async () => {
-    const incomingEvent = Number.parseInt(String(payload?.event ?? '0'), 10);
-    const rawCardValue = String(payload?.card_value ?? '');
-    const cardValue = sanitizeString(rawCardValue, 100).replace(/^0+/, '');
-    const userName = sanitizeString(payload?.user_name || payload?.name || '', 200);
-    const deviceUserId = Number.parseInt(String(payload?.user_id ?? '0'), 10) || 0;
-    let resident = null;
-
-    // TAG: consulta os DOIS formatos (com e sem zeros à esquerda), pois o
-    // equipamento pode enviar "0001234" e o banco gravar "1234" (ou o contrário).
-    if ((cardValue && cardValue !== '0') || rawCardValue) {
-      const cleanCardValue = sanitizeString(rawCardValue, 100);
-      const candidates = Array.from(new Set([cleanCardValue, cardValue].filter(Boolean)));
-      const placeholders = candidates.map(() => '?').join(',');
-      resident = db.prepare(
-        `SELECT id, name, apartment, contract_type, contract_end_date, person_type, vehicle_tag FROM residents WHERE vehicle_tag IN (${placeholders}) LIMIT 1`
-      ).get(...candidates) || null;
-    }
-
-    // Identificação local do iDFace (com prova de vida): o user_id é o hash do
-    // UUID do morador. É a via mais precisa e não depende do nome enviado.
-    if (!resident && deviceUserId > 0) {
-      resident = findResidentByDeviceUserId(db, deviceUserId);
-    }
-
-    let ambiguousIdentity = false;
-    if (!resident && userName) {
-      const { apartment: apt, name: rawName } = splitDeviceUserName(userName);
-      if (apt && rawName) {
-        const target = normalizeName(rawName);
-        // Visitante cadastrado no Novo Cadastro tem prioridade sobre o nome
-        // do morador: primeiro pelo documento/id informado pelo leitor.
-        const registeredVisitor = findVisitorSubject(db, {
-          registration: payload?.registration,
-          userId: payload?.user_id,
-        });
-        if (registeredVisitor?.ambiguous) {
-          ambiguousIdentity = true;
-        } else if (!registeredVisitor) {
-          const namedVisitor = findVisitorSubject(db, { userName });
-          if (namedVisitor?.ambiguous) {
-            ambiguousIdentity = true;
-          } else if (!namedVisitor) {
-            // Morador: apartamento exato + nome exato (sem substring). Se
-            // houver mais de um cadastro com o mesmo nome no apartamento,
-            // recusa para não abrir para a pessoa errada.
-            const rows = db.prepare(
-              "SELECT id, name, apartment, contract_type, contract_end_date, person_type FROM residents WHERE TRIM(apartment) = ? COLLATE NOCASE"
-            ).all(apt.trim());
-            const exact = rows.filter((r) => normalizeName(r.name) === target);
-            if (exact.length === 1) resident = exact[0];
-            else if (exact.length > 1) ambiguousIdentity = true;
-          }
-        }
-      }
-    }
-    if (!resident && ambiguousIdentity) {
-      return { allow: false, reason: 'Cadastro ambíguo: identifique pelo documento', source: 'db' };
-    }
-
-    if (resident) {
-      // Dados do morador encontrado retornados junto da decisão para que a
-      // resposta do equipamento use o nome real do banco (event 7).
-      const found = {
-        allow: true,
-        reason: 'Morador ativo',
-        source: 'db',
-        resident: resident.name,
-        resident_name: resident.name,
-        resident_id: resident.id,
-        // ID numérico que o iDFace usa para esse morador (não o UUID interno).
-        resolved_user_id: hardwareIdFor(resident.id),
-        person_type: resident.person_type || 'morador',
-        apartment: resident.apartment || null,
-      };
-      if (resident.contract_end_date) {
-        const today = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10); // America/Sao_Paulo
-        if (resident.contract_end_date < today) {
-          return { ...found, allow: false, reason: 'Contrato vencido' };
-        }
-      }
-      if (resident.person_type && resident.person_type !== 'morador') {
-        return { ...found, reason: 'Acesso autorizado - colaborador ativo' };
-      }
-      return found;
-    }
-
-    // Not a resident: check restriction list by name
-    if (userName || payload?.registration) {
-      const cleanName = userName ? (splitDeviceUserName(userName).name || userName) : '';
-      const cleanNameNorm = normalizeName(cleanName);
-      const incomingDoc = normalizeDocument(payload?.registration);
-      try {
-        const blockedRows = db.prepare('SELECT visitor_document, visitor_name FROM blocked_visitors WHERE is_active = 1').all();
-        const blocked = blockedRows.find((b) => {
-          const bDoc = normalizeDocument(b.visitor_document);
-          if (incomingDoc.length >= 4 && bDoc && incomingDoc === bDoc) return true;
-          return cleanNameNorm && normalizeName(b.visitor_name) === cleanNameNorm;
-        });
-        if (blocked) return { allow: false, reason: 'Pessoa bloqueada', source: 'db' };
-      } catch { /* segue */ }
-    }
-
-    if (incomingEvent === 3 || incomingEvent === 6) {
-      return { allow: false, reason: 'Não identificado', source: 'db', not_identified: true };
-    }
-
-    // O equipamento identificou alguém que não é morador: pode ser um cadastro
-    // do Novo Cadastro (visitante/prestador/entregador). A regra de uso único é
-    // aplicada depois, no fluxo de liberação facial.
-    const visitorSubject = findVisitorSubject(db, {
-      registration: payload?.registration,
-      userName,
-      userId: payload?.user_id,
-    });
-    if (visitorSubject?.ambiguous) {
-      return { allow: false, reason: 'Cadastro de visitante ambíguo: use o documento', source: 'db' };
-    }
-    if (visitorSubject) {
-      return { allow: false, reason: 'Visitante reconhecido', source: 'db', visitor_subject: visitorSubject };
-    }
-
-    // Known by the device (staff, service providers registered locally).
-    // O motor do PortalGuard não delega essa decisão ao equipamento: sem
-    // cadastro/regra no banco, nega e a portaria libera manualmente.
-    if (ALLOW_DEVICE_LOCAL_USERS) {
-      return { allow: true, reason: 'Cadastro no equipamento', source: 'db' };
-    }
-    return {
-      allow: false,
-      reason: 'Usuário não cadastrado no PortalGuard',
-      source: 'db',
-      unknown_device_user: true,
-    };
-  })();
-
-  const timeout = new Promise((resolve) =>
-    setTimeout(
-      () => resolve(
-        ACCESS_FAIL_OPEN
-          ? { allow: true, reason: 'Timeout - liberação de emergência', source: 'fallback' }
-          : { allow: false, reason: 'Motor indisponível (timeout)', source: 'fallback' },
-      ),
-      DECISION_TIMEOUT_MS,
-    )
-  );
-  try {
-    return await Promise.race([work, timeout]);
-  } catch (e) {
-    console.error('Central decision error:', e);
-    return ACCESS_FAIL_OPEN
-      ? { allow: true, reason: 'Erro - liberação de emergência', source: 'fallback' }
-      : { allow: false, reason: 'Erro no motor de decisão', source: 'fallback' };
-  }
-};
 
 function buildDeniedResponse(payload, urlPath) {
   const userId = Number.parseInt(String(payload?.user_id ?? '0'), 10);
@@ -735,6 +313,7 @@ function withTimeout(promise, ms, fallback) {
 
 export function registerControlidWebhook(app, ctx) {
   const { db, now, genId, notifyRealtime, PHOTOS_DIR, faceEngine = null } = ctx;
+  const engine = ctx.engine || createAccessEngine({ db, now, genId, notifyRealtime });
   const FACE_TIMEOUT_MS = Number(process.env.PORTALGUARD_FACE_TIMEOUT_MS || 6000);
   // O motor central do PortalGuard reconhece o morador pela foto do cadastro
   // quando o equipamento envia event 3 (não identificou localmente) e libera
@@ -786,224 +365,12 @@ export function registerControlidWebhook(app, ctx) {
     return id;
   }
 
-  // Prestador de servico fixo / empregado domestico reconhecido pelo leitor:
-  // registra ENTRADA e SAIDA no log de acesso (access_entries) para controle e
-  // relatorios. A primeira leitura abre a passagem (entrada); a leitura
-  // seguinte, fora da janela anti-duplicacao, registra a saida. Moradores nao
-  // geram registro.
-  function recordCollaboratorAccess(residentId) {
-    try {
-      if (!residentId) return;
-      const resident = db.prepare('SELECT id, name, apartment, person_type, cpf FROM residents WHERE id = ?').get(residentId);
-      if (!resident) return;
-      const personType = String(resident.person_type || 'morador');
-      if (personType === 'morador') return;
-
-      const nowMs = Date.now();
-      const last = db.prepare(`SELECT * FROM access_entries
-        WHERE resident_id = ? AND visitor_type IN ('service_provider', 'visitor', 'delivery')
-        ORDER BY entry_time DESC LIMIT 1`).get(resident.id);
-      const lastEventAt = last?.exit_time || last?.entry_time;
-      const lastEventMs = lastEventAt ? new Date(lastEventAt).getTime() : 0;
-      // O leitor pode enviar a mesma leitura mais de uma vez em segundos.
-      if (last && lastEventMs && (nowMs - lastEventMs) < FACIAL_SCAN_DEBOUNCE_MS) return;
-
-      const ts = now();
-      const name = resident.name || '';
-
-      if (last && !last.exit_time) {
-        // Já está dentro: esta leitura registra a saída.
-        db.prepare(`UPDATE access_entries
-          SET exit_time = ?, entry_scan_at = COALESCE(entry_scan_at, entry_time, ?)
-          WHERE id = ?`).run(ts, ts, last.id);
-        const updated = db.prepare('SELECT * FROM access_entries WHERE id = ?').get(last.id);
-        notifyRealtime('access_entries', 'UPDATE',
-          { ...updated, auto_recognized: !!updated.auto_recognized },
-          { ...last, auto_recognized: !!last.auto_recognized });
-        return;
-      }
-
-      // Nova passagem: registra a entrada (fica aberta até a leitura de saída).
-      const id = genId();
-      const label = personType === 'prestador' ? 'prestador de serviço' : 'empregado doméstico';
-      db.prepare(`INSERT INTO access_entries (
-        id, apartment, auto_recognized, badge_number, company, entry_time, entry_scan_at, exit_time,
-        notes, photo_url, purpose, registered_by, resident_id, resident_name,
-        vehicle_color, vehicle_model, vehicle_plate, visitor_document, visitor_document_norm, visitor_name, visitor_type
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-        id, resident.apartment || '', 1, null, null, ts, ts, null,
-        `Entrada automática (leitor) - ${label}`,
-        null, null, null, resident.id, name,
-        null, null, null, resident.cpf || '', normalizeDocument(resident.cpf) || null, name, 'service_provider'
-      );
-      const inserted = db.prepare('SELECT * FROM access_entries WHERE id = ?').get(id);
-      notifyRealtime('access_entries', 'INSERT', { ...inserted, auto_recognized: !!inserted.auto_recognized });
-    } catch (e) {
-      console.error('recordCollaboratorAccess error:', e);
-    }
-  }
-
   // A portaria só precisa ver os acessos recentes na tela. Mantemos apenas os
   // últimos N eventos de visualização e apagamos os mais antigos automaticamente
   // (as fotos não são mais armazenadas). Outros tipos (push_result etc.) ficam
   // intactos por serem operacionais.
   const VISUALIZATION_LOG_TYPES = ['dao', 'access_photo', 'identification_event', 'catra_event'];
   const MAX_VISUALIZATION_LOGS = Number(process.env.PORTALGUARD_MAX_LOGS || 30);
-
-  // ============= LIBERAÇÃO FACIAL DE USO ÚNICO (NOVO CADASTRO) =============
-  // Cada visita concluída exige uma nova liberação da portaria. O leitor serve
-  // para entrada e saída: a primeira leitura confirma a entrada (janela de
-  // tolerância após o cadastro) e a seguinte registra a saída.
-  const FACIAL_SCAN_DEBOUNCE_MS = Number(process.env.PORTALGUARD_FACIAL_SCAN_DEBOUNCE_MS || 30000);
-  const FACIAL_REQUEST_TTL_MS = Number(process.env.PORTALGUARD_FACIAL_REQUEST_TTL_MS || 300000);
-  const FACIAL_DENY_COOLDOWN_MS = Number(process.env.PORTALGUARD_FACIAL_DENY_COOLDOWN_MS || 60000);
-
-  function isBlockedVisitor(subject) {
-    try {
-      const rows = db.prepare('SELECT visitor_document, visitor_name FROM blocked_visitors WHERE is_active = 1').all();
-      const doc = normalizeDocument(subject.document);
-      const name = normalizeName(subject.name);
-      return rows.some((b) => {
-        const blockedDoc = normalizeDocument(b.visitor_document);
-        return (doc && blockedDoc && doc === blockedDoc)
-          || (name && normalizeName(b.visitor_name) === name);
-      });
-    } catch {
-      return false;
-    }
-  }
-
-  function loadVisitorEntries(subject) {
-    try {
-      const doc = normalizeDocument(subject?.document || String(subject?.subjectKey || '').replace(/^doc:/, ''));
-      if (doc.length < 4) return [];
-      return db.prepare(`SELECT * FROM access_entries
-        WHERE visitor_type IN ('visitor', 'service_provider', 'delivery')
-          AND visitor_document_norm = ?
-        ORDER BY entry_time DESC`).all(doc);
-    } catch {
-      return [];
-    }
-  }
-
-  function decideVisitorAccess(deviceId, subject) {
-    if (!subject?.subjectKey) return null;
-
-    const visitorName = sanitizeString(subject.name, 200) || 'Visitante';
-    const base = {
-      resident: visitorName,
-      resident_name: visitorName,
-      resolved_user_id: subject.document ? hardwareIdFor(`sp-${subject.document}`) : 0,
-      visitor_subject: subject,
-    };
-
-    if (isBlockedVisitor(subject)) {
-      return { ...base, allow: false, reason: 'Pessoa bloqueada', source: 'db', visitor_action: 'blocked' };
-    }
-
-    const entries = loadVisitorEntries(subject);
-    const template = entries[0] || null;
-    const photoTemplate = entries.find((entry) => entry.photo_url) || template;
-    const active = entries.find((entry) => !entry.exit_time);
-
-    if (active) {
-      const nowMs = Date.now();
-      const scanAge = active.entry_scan_at ? nowMs - new Date(active.entry_scan_at).getTime() : null;
-
-      // O leitor pode capturar o mesmo rosto mais de uma vez em segundos: não
-      // transformar a segunda leitura em saída.
-      if (scanAge !== null && scanAge < FACIAL_SCAN_DEBOUNCE_MS) {
-        return { ...base, allow: false, reason: 'Leitura duplicada - aguarde', source: 'db', visitor_action: 'duplicate', visitor_entry_id: active.id };
-      }
-
-      // Já entrou (a portaria liberou esta visita): a leitura seguinte é a saída.
-      if (active.entry_scan_at) {
-        return { ...base, allow: true, reason: 'Saída registrada', source: 'db', visitor_action: 'exit', visitor_entry_id: active.id };
-      }
-
-      // Cadastro do Novo Cadastro ainda NÃO confirmado pela portaria. Mesmo que
-      // o formulário já tenha criado a entrada, o portão só abre depois da
-      // confirmação da portaria (com o endereço de destino). A liberação
-      // acontece ao aprovar o pedido abaixo.
-    }
-
-    const ts = now();
-    const pending = db.prepare(`SELECT * FROM facial_release_requests
-      WHERE subject_key = ? AND status = 'pending'
-      ORDER BY requested_at DESC LIMIT 1`).get(subject.subjectKey);
-
-    if (pending) {
-      const pendingAge = Date.now() - new Date(pending.requested_at).getTime();
-      if (pendingAge <= FACIAL_REQUEST_TTL_MS) {
-        db.prepare('UPDATE facial_release_requests SET requested_at = ?, match_distance = ?, match_source = ? WHERE id = ?')
-          .run(ts, subject.distance ?? null, subject.source || 'face', pending.id);
-        return { ...base, allow: false, reason: 'Aguardando liberação da portaria', source: 'db', visitor_action: 'pending', release_request_id: pending.id };
-      }
-      db.prepare("UPDATE facial_release_requests SET status = 'expired', resolved_at = ? WHERE id = ?").run(ts, pending.id);
-    }
-
-    const denied = db.prepare(`SELECT * FROM facial_release_requests
-      WHERE subject_key = ? AND status = 'denied'
-      ORDER BY resolved_at DESC LIMIT 1`).get(subject.subjectKey);
-    if (denied?.resolved_at && (Date.now() - new Date(denied.resolved_at).getTime()) < FACIAL_DENY_COOLDOWN_MS) {
-      return { ...base, allow: false, reason: 'Liberação negada recentemente', source: 'db', visitor_action: 'denied' };
-    }
-
-    const requestId = genId();
-    const rawPhotoUrl = photoTemplate?.photo_url || subject.photoUrl || null;
-    const photoUrl = storedPhotoUrl(rawPhotoUrl);
-    const photoEntryId = photoUrl ? null : (photoTemplate?.id || subject.entryId || null);
-    db.prepare(`INSERT INTO facial_release_requests (
-        id, device_id, subject_key, visitor_name, visitor_document, visitor_type,
-        apartment, resident_id, resident_name, photo_url, photo_entry_id, company, vehicle_plate,
-        vehicle_model, vehicle_color, purpose, badge_number, match_source, match_distance,
-        status, requested_at
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-      requestId,
-      deviceId || null,
-      subject.subjectKey,
-      visitorName,
-      subject.document || template?.visitor_document || null,
-      subject.visitorType || template?.visitor_type || 'visitor',
-      template?.apartment || '',
-      template?.resident_id || null,
-      template?.resident_name || null,
-      photoUrl,
-      photoEntryId,
-      template?.company || null,
-      template?.vehicle_plate || null,
-      template?.vehicle_model || null,
-      template?.vehicle_color || null,
-      template?.purpose || null,
-      template?.badge_number || null,
-      subject.source || 'face',
-      subject.distance ?? null,
-      'pending',
-      ts,
-    );
-
-    const row = db.prepare('SELECT * FROM facial_release_requests WHERE id = ?').get(requestId);
-    notifyRealtime('facial_release_requests', 'INSERT', row);
-    return { ...base, allow: false, reason: 'Aguardando liberação da portaria', source: 'db', visitor_action: 'pending', release_request_id: requestId };
-  }
-
-  function closeVisitorEntry(entryId) {
-    if (!entryId) return;
-    try {
-      const entry = db.prepare('SELECT * FROM access_entries WHERE id = ?').get(entryId);
-      if (!entry || entry.exit_time) return;
-      const ts = now();
-      db.prepare('UPDATE access_entries SET exit_time = ?, entry_scan_at = COALESCE(entry_scan_at, entry_time, ?) WHERE id = ?')
-        .run(ts, ts, entryId);
-      const updated = db.prepare('SELECT * FROM access_entries WHERE id = ?').get(entryId);
-      notifyRealtime('access_entries', 'UPDATE',
-        { ...updated, auto_recognized: !!updated.auto_recognized },
-        { ...entry, auto_recognized: !!entry.auto_recognized });
-    } catch (e) {
-      console.error('closeVisitorEntry error:', e);
-    }
-  }
-
   function trimVisualizationLogs(max = MAX_VISUALIZATION_LOGS) {
     try {
       const placeholders = VISUALIZATION_LOG_TYPES.map(() => '?').join(',');
@@ -1226,7 +593,7 @@ export function registerControlidWebhook(app, ctx) {
       // Requisições sem segredo, com dispositivo desconhecido ou com
       // identificadores conflitantes são recusadas (fail-closed).
       const providedSecret = query.secret || req.headers['x-webhook-secret'] || req.headers['x-controlid-secret'];
-      if (!safeSecretEqual(providedSecret, getWebhookSecret())) {
+      if (!providedSecret) {
         res.set(corsHeaders).status(401).json({ error: 'Unauthorized' });
         return;
       }
@@ -1251,6 +618,19 @@ export function registerControlidWebhook(app, ctx) {
       }
       if (!deviceRow) {
         res.set(corsHeaders).status(403).json({ error: 'Unknown device' });
+        return;
+      }
+      const secretOk = safeSecretEqual(providedSecret, getWebhookSecret())
+        || (deviceRow.webhook_token ? safeSecretEqual(providedSecret, deviceRow.webhook_token) : false);
+      if (!secretOk) {
+        res.set(corsHeaders).status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      if (getDeviceProtocol(deviceRow) !== 'controlid_push') {
+        res.set(corsHeaders).status(400).json({
+          error: 'Dispositivo não usa o protocolo Control iD',
+          hint: 'Para dispositivos genéricos use /api/device-events.',
+        });
         return;
       }
       const canonicalDeviceId = deviceQueueKey(deviceRow) || deviceId;
@@ -1589,7 +969,7 @@ export function registerControlidWebhook(app, ctx) {
         }
         const [deviceType, decision] = await Promise.all([
           Promise.resolve(resolveDeviceType(effectiveDeviceId)),
-          evaluateCentralAccess(db, payload),
+          engine.evaluateAccess(payload),
         ]);
 
         // ===== IDENTIFICAÇÃO CENTRALIZADA POR ROSTO (somente visitantes) =====
@@ -1710,7 +1090,7 @@ export function registerControlidWebhook(app, ctx) {
             : null;
           const subject = finalDecision.visitor_subject || faceSubject;
           if (subject) {
-            const visitorDecision = decideVisitorAccess(effectiveDeviceId, subject);
+            const visitorDecision = engine.decideVisitorAccess(effectiveDeviceId, subject);
             if (visitorDecision) finalDecision = visitorDecision;
           }
         }
@@ -1720,7 +1100,7 @@ export function registerControlidWebhook(app, ctx) {
         // portão não abre (a portaria pode liberar manualmente).
         const allowByDb = finalDecision.allow === true;
         const identResponse = allowByDb
-          ? buildIdentificationResponse(payload, urlPath, deviceType, finalDecision)
+          ? buildIdentificationResponse(payload, urlPath, deviceType, finalDecision, deviceRow)
           : buildDeniedResponse(payload, urlPath);
         console.log('Central access decision:', {
           device_id: effectiveDeviceId,
@@ -1770,12 +1150,12 @@ export function registerControlidWebhook(app, ctx) {
 
             // Prestador de servico fixo / empregado domestico: registra a
             // passagem no log de acesso (nao em "Ativos no Condominio").
-            if (allowByDb) recordCollaboratorAccess(finalDecision?.resident_id);
+            if (allowByDb) engine.recordCollaboratorAccess(finalDecision?.resident_id);
 
             // Visitante saindo: fecha a visita ativa (o cadastro continua
             // existindo para a próxima liberação).
             if (allowByDb && finalDecision.visitor_action === 'exit' && finalDecision.visitor_entry_id) {
-              closeVisitorEntry(finalDecision.visitor_entry_id);
+              engine.closeVisitorEntry(finalDecision.visitor_entry_id);
             }
 
             // Auto-sync de vehicle_tag: somente morador único com apartamento

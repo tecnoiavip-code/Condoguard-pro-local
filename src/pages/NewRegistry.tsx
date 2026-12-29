@@ -100,7 +100,7 @@ export const NewRegistry = () => {
 
   const [showDeviceFacialDialog, setShowDeviceFacialDialog] = useState(false);
   const [showMapDialog, setShowMapDialog] = useState(false);
-  const facialDevices = devices.filter(d => d.type === 'facial_recognition' && d.isActive !== false);
+  const facialDevices = devices.filter(d => d.type === 'facial_recognition' && d.isActive !== false && (!d.protocol || d.protocol === 'controlid_push'));
 
   useEffect(() => {
     loadBlockedVisitors();

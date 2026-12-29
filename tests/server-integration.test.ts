@@ -4,6 +4,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import net from 'node:net';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,6 +30,9 @@ let base = '';
 let token = '';
 let tmpDir = '';
 const WEBHOOK_SECRET = 'itest-secret';
+let relayServer: http.Server | null = null;
+let relayPort = 0;
+const relayHits: Array<{ method: string; url: string; headers: http.IncomingHttpHeaders; body: any }> = [];
 
 function webhookUrl(path = '', params = ''): string {
   const sep = path.includes('?') ? '&' : '?';
@@ -56,6 +60,13 @@ async function api(path: string, init: RequestInit = {}): Promise<any> {
   return res.json();
 }
 
+async function getDeviceBySerial(serial: string): Promise<any> {
+  const res = await api('/api/table/devices?select=*&filters=' + encodeURIComponent(JSON.stringify([
+    { col: 'serial_number', op: 'eq', value: serial },
+  ])));
+  return res.data?.[0] || null;
+}
+
 // Mesmo algoritmo usado no cadastro (src/lib/device-capture.ts) e no webhook.
 function hardwareIdFor(value: string): number {
   let hash = 0;
@@ -68,6 +79,22 @@ beforeAll(async () => {
   port = await getFreePort();
   const httpsPort = await getFreePort();
   base = `http://127.0.0.1:${port}`;
+
+  // Relé HTTP local para validar abertura configurável por dispositivo.
+  relayPort = await getFreePort();
+  relayServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let parsed: any = raw;
+      try { parsed = raw ? JSON.parse(raw) : {}; } catch { /* mantém texto */ }
+      relayHits.push({ method: req.method || '', url: req.url || '', headers: req.headers, body: parsed });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise<void>((resolve) => relayServer!.listen(relayPort, '127.0.0.1', () => resolve()));
 
   server = spawn(process.execPath, [serverEntry], {
     env: {
@@ -118,6 +145,57 @@ beforeAll(async () => {
     });
     expect(created.error).toBeNull();
   }
+
+  // Dispositivos multi-marca (webhook genérico / LPR) com relé HTTP configurável.
+  const lprCreated = await api('/api/table/devices', {
+    method: 'POST',
+    body: JSON.stringify({
+      row: {
+        id: 'it_dev_lpr',
+        name: 'LPR Garagem',
+        type: 'license_plate',
+        location: 'Garagem',
+        status: 'online',
+        serial_number: 'lpr-1',
+        is_active: true,
+        protocol: 'generic_webhook',
+        brand: 'generic',
+        gate_config: {
+          relay_url: `http://127.0.0.1:${relayPort}/open`,
+          relay_method: 'POST',
+          relay_token: 'relay-secret',
+          relay_channel: '2',
+        },
+      },
+    }),
+  });
+  expect(lprCreated.error).toBeNull();
+  expect(lprCreated.data[0].protocol).toBe('generic_webhook');
+  expect(lprCreated.data[0].webhook_token).toBeTruthy();
+
+  const lprTwoCreated = await api('/api/table/devices', {
+    method: 'POST',
+    body: JSON.stringify({
+      row: {
+        id: 'it_dev_lpr2',
+        name: 'LPR Garagem 2',
+        type: 'license_plate',
+        location: 'Garagem 2',
+        status: 'online',
+        serial_number: 'lpr-2',
+        is_active: true,
+        protocol: 'generic_webhook',
+        brand: 'generic',
+        gate_config: {
+          relay_url: `http://127.0.0.1:${relayPort}/open2`,
+          relay_method: 'POST',
+          relay_token: 'relay-secret-2',
+        },
+      },
+    }),
+  });
+  expect(lprTwoCreated.error).toBeNull();
+  expect(lprTwoCreated.data[0].webhook_token).toBeTruthy();
 });
 
 function killServer(child: ChildProcess): Promise<void> {
@@ -131,6 +209,9 @@ function killServer(child: ChildProcess): Promise<void> {
 
 afterAll(async () => {
   if (server) await killServer(server);
+  if (relayServer) {
+    await new Promise<void>((resolve) => relayServer!.close(() => resolve()));
+  }
   if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -1351,6 +1432,288 @@ describe('integração do backend local', () => {
     const poll = await fetch(webhookUrl('', `deviceId=${deviceId}`));
     expect(poll.status).toBe(200);
     expect((await poll.text()).trim()).toBe('');
+  });
+
+  it('webhook genérico/LPR: placa de morador libera e aciona o relé HTTP com token', async () => {
+    const resident = await api('/api/table/residents', {
+      method: 'POST',
+      body: JSON.stringify({ row: { id: 'it_plate_res', name: 'Morador Placa', apartment: '950', person_type: 'morador', vehicle_plate: 'ABC1D23' } }),
+    });
+    expect(resident.error).toBeNull();
+    const device = await getDeviceBySerial('lpr-1');
+    const before = relayHits.length;
+    const res = await fetch(`${base}/api/device-events?deviceId=lpr-1&secret=${encodeURIComponent(device.webhook_token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plate: 'ABC-1D23', confidence: 95 }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.allow).toBe(true);
+    expect(body.action).toBe('open');
+    expect(body.event).toBe('plate');
+    expect(body.credential_type).toBe('plate');
+    expect(body.relay_configured).toBe(true);
+    expect(body.relay_triggered).toBe(true);
+    // Relé configurado: o servidor aciona; o dispositivo não precisa abrir sozinho.
+    expect(body.open_gate).toBe(false);
+    expect(relayHits.length).toBe(before + 1);
+    const hit = relayHits[relayHits.length - 1];
+    expect(hit.method).toBe('POST');
+    expect(hit.url).toBe('/open');
+    expect(hit.headers.authorization).toBe('Bearer relay-secret');
+    expect(hit.body.channel).toBe('2');
+    expect(hit.body.event).toBe('open_gate');
+    expect(hit.body.plate).toBe('ABC1D23');
+    expect(hit.body.device_id).toBe('lpr-1');
+  });
+
+  it('LPR nega placa ambígua, contrato vencido e placa não cadastrada sem acionar relé', async () => {
+    await api('/api/table/residents', {
+      method: 'POST',
+      body: JSON.stringify({ row: { id: 'it_plate_dup1', name: 'Duplicado Um', apartment: '953', vehicle_plate: 'XYZ9K88' } }),
+    });
+    await api('/api/table/residents', {
+      method: 'POST',
+      body: JSON.stringify({ row: { id: 'it_plate_dup2', name: 'Duplicado Dois', apartment: '954', vehicle_plate: 'XYZ9K88' } }),
+    });
+    await api('/api/table/residents', {
+      method: 'POST',
+      body: JSON.stringify({
+        row: {
+          id: 'it_plate_exp',
+          name: 'Contrato Vencido Placa',
+          apartment: '955',
+          vehicle_plate: 'QWE2A34',
+          contract_end_date: '2020-01-01',
+        },
+      }),
+    });
+    const device = await getDeviceBySerial('lpr-1');
+    const postPlate = (plate: string) => fetch(`${base}/api/device-events?deviceId=lpr-1&secret=${encodeURIComponent(device.webhook_token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plate }),
+    });
+    const before = relayHits.length;
+
+    const ambiguous = await (await postPlate('XYZ9K88')).json();
+    expect(ambiguous.allow).toBe(false);
+    expect(ambiguous.reason).toContain('ambígua');
+
+    const expired = await (await postPlate('QWE2A34')).json();
+    expect(expired.allow).toBe(false);
+    expect(expired.reason).toContain('Contrato vencido');
+
+    const unknown = await (await postPlate('ZZZ9Z99')).json();
+    expect(unknown.allow).toBe(false);
+    expect(unknown.reason).toContain('não cadastrada');
+
+    expect(relayHits.length).toBe(before);
+  });
+
+  it('LPR de visita pré-cadastrada gera pedido de liberação e a leitura seguinte registra a saída', async () => {
+    await api('/api/table/residents', {
+      method: 'POST',
+      body: JSON.stringify({ row: { id: 'it_plate_dest', name: 'Morador Destino Placa', apartment: '951', person_type: 'morador' } }),
+    });
+    const entryInsert = await api('/api/table/access_entries', {
+      method: 'POST',
+      body: JSON.stringify({
+        row: {
+          id: 'it_plate_visit',
+          visitor_name: 'Visitante Placa',
+          visitor_document: 'VISPLATE1',
+          visitor_type: 'service_provider',
+          vehicle_plate: 'VIS1A23',
+          apartment: '951',
+          entry_time: new Date().toISOString(),
+          exit_time: null,
+        },
+      }),
+    });
+    expect(entryInsert.error).toBeNull();
+
+    const device = await getDeviceBySerial('lpr-1');
+    const postPlate = (plate: string) => fetch(`${base}/api/device-events?deviceId=lpr-1&secret=${encodeURIComponent(device.webhook_token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plate }),
+    });
+
+    const pending = await (await postPlate('VIS1A23')).json();
+    expect(pending.allow).toBe(false);
+    expect(pending.visitor_action).toBe('pending');
+    expect(pending.release_request_id).toBeTruthy();
+    expect(pending.plate).toBe('VIS1A23');
+
+    const requests = await api('/api/table/facial_release_requests?select=*&filters=' + encodeURIComponent(JSON.stringify([
+      { col: 'subject_key', op: 'eq', value: 'plate:VIS1A23' },
+    ])));
+    expect(requests.error).toBeNull();
+    expect(requests.data).toHaveLength(1);
+    const request = requests.data[0];
+    expect(request.status).toBe('pending');
+    expect(request.visitor_name).toBe('Visitante Placa');
+    expect(request.visitor_document).toBe('VISPLATE1');
+    expect(request.vehicle_plate).toBe('VIS1A23');
+
+    const beforeApprove = relayHits.length;
+    const approve = await fetch(`${base}/api/functions/facial-release`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ action: 'approve', request_id: request.id, resident_id: 'it_plate_dest' }),
+    });
+    expect(approve.status).toBe(200);
+    const approveBody = await approve.json();
+    expect(approveBody.ok).toBe(true);
+    expect(approveBody.remote_open).toBe(true);
+    expect(relayHits.length).toBe(beforeApprove + 1);
+    expect(relayHits[relayHits.length - 1].body.event_source).toBe('facial_release');
+
+    const afterApprove = await api('/api/table/access_entries?select=*&filters=' + encodeURIComponent(JSON.stringify([
+      { col: 'id', op: 'eq', value: 'it_plate_visit' },
+    ])));
+    expect(afterApprove.data).toHaveLength(1);
+    const entry = afterApprove.data[0];
+    expect(entry.apartment).toBe('951');
+    expect(entry.resident_id).toBe('it_plate_dest');
+    expect(entry.entry_scan_at).toBeTruthy();
+    expect(entry.exit_time).toBeNull();
+
+    // Fora da janela anti-duplicação: a próxima leitura da placa é a saída.
+    await api('/api/table/access_entries', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        set: {
+          entry_time: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+          entry_scan_at: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+        },
+        filters: [{ col: 'id', op: 'eq', value: 'it_plate_visit' }],
+      }),
+    });
+    const exit = await (await postPlate('VIS1A23')).json();
+    expect(exit.allow).toBe(true);
+    expect(exit.visitor_action).toBe('exit');
+    expect(exit.relay_triggered).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const exited = await api('/api/table/access_entries?select=*&filters=' + encodeURIComponent(JSON.stringify([
+      { col: 'id', op: 'eq', value: 'it_plate_visit' },
+    ])));
+    expect(exited.data[0].exit_time).toBeTruthy();
+  });
+
+  it('webhook genérico reconhece face/biometria e aplica confiança mínima', async () => {
+    await api('/api/table/residents', {
+      method: 'POST',
+      body: JSON.stringify({ row: { id: 'it_gen_face', name: 'Morador Generico', apartment: '952', person_type: 'morador' } }),
+    });
+    const device = await getDeviceBySerial('lpr-1');
+    const post = (payload: Record<string, unknown>) => fetch(
+      `${base}/api/device-events?deviceId=lpr-1&secret=${encodeURIComponent(device.webhook_token)}`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+    );
+
+    const face = await (await post({
+      credential_type: 'face',
+      user_id: hardwareIdFor('it_gen_face'),
+      user_name: '952 - Morador Generico',
+      confidence: 90,
+    })).json();
+    expect(face.allow).toBe(true);
+    expect(face.relay_triggered).toBe(true);
+    expect(face.resident_name).toBe('Morador Generico');
+
+    const low = await (await post({
+      credential_type: 'fingerprint',
+      user_name: '952 - Morador Generico',
+      confidence: 20,
+    })).json();
+    expect(low.allow).toBe(false);
+    expect(low.reason).toContain('Confiança');
+
+    const fingerprint = await (await post({
+      credential_type: 'fingerprint',
+      user_name: '952 - Morador Generico',
+      confidence: 88,
+    })).json();
+    expect(fingerprint.allow).toBe(true);
+    expect(fingerprint.credential_type).toBe('fingerprint');
+  });
+
+  it('tokens por dispositivo são isolados e protocolos não se misturam', async () => {
+    const lprOne = await getDeviceBySerial('lpr-1');
+    const lprTwo = await getDeviceBySerial('lpr-2');
+    expect(lprOne.webhook_token).toBeTruthy();
+    expect(lprTwo.webhook_token).toBeTruthy();
+    expect(lprOne.webhook_token).not.toBe(lprTwo.webhook_token);
+
+    // Token do dispositivo 1 não autoriza o dispositivo 2.
+    const wrongToken = await fetch(`${base}/api/device-events?deviceId=lpr-2&secret=${encodeURIComponent(lprOne.webhook_token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plate: 'ABC1D23' }),
+    });
+    expect(wrongToken.status).toBe(401);
+
+    // Dispositivo genérico não aceita o endpoint Control iD.
+    const wrongEndpoint = await fetch(`${base}/api/controlid-webhook?deviceId=lpr-1&secret=${encodeURIComponent(lprOne.webhook_token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 1, user_id: 1, portal_id: 1 }),
+    });
+    expect(wrongEndpoint.status).toBe(400);
+
+    // Dispositivo Control iD não é processado pelo gateway genérico.
+    const controlidOnGeneric = await fetch(`${base}/api/device-events?deviceId=cid-dec-1&secret=${WEBHOOK_SECRET}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plate: 'ABC1D23' }),
+    });
+    expect(controlidOnGeneric.status).toBe(400);
+
+    // Comandos e configuração push Control iD são recusados em dispositivo genérico.
+    const command = await fetch(`${base}/api/device-commands`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ device_id: 'lpr-1', endpoint: 'load_objects', body: {} }),
+    });
+    expect(command.status).toBe(400);
+
+    const pushConfig = await fetch(`${base}/api/functions/controlid-webhook/push-config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ device_id: 'lpr-1' }),
+    });
+    expect(pushConfig.status).toBe(400);
+
+    // network-info expõe protocolo e token individual por dispositivo.
+    const netInfo = await api('/api/network-info');
+    expect(netInfo.error).toBeNull();
+    const netLpr = netInfo.data.devices.find((d: any) => d.deviceId === 'lpr-1');
+    expect(netLpr.protocol).toBe('generic_webhook');
+    expect(netLpr.webhookToken).toBe(lprOne.webhook_token);
+  });
+
+  it('dispositivo genérico desativado nega eventos e não aciona o relé', async () => {
+    const lprTwo = await getDeviceBySerial('lpr-2');
+    await api('/api/table/devices', {
+      method: 'PATCH',
+      body: JSON.stringify({ set: { is_active: false }, filters: [{ col: 'id', op: 'eq', value: 'it_dev_lpr2' }] }),
+    });
+    const before = relayHits.length;
+    const res = await fetch(`${base}/api/device-events?deviceId=lpr-2&secret=${encodeURIComponent(lprTwo.webhook_token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plate: 'ABC1D23' }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.allow).toBe(false);
+    expect(body.disabled).toBe(true);
+    expect(body.action).toBe('deny');
+    expect(body.relay_triggered).toBe(false);
+    expect(relayHits.length).toBe(before);
   });
 });
 

@@ -687,23 +687,42 @@ export const supabaseStorage = {
       return [];
     }
     
-    return (data || []).map((d: any) => ({
-      id: d.id,
-      name: d.name,
-      type: d.type as any,
-      location: d.location,
-      status: d.status as any,
-      lastSync: d.last_sync,
-      ipAddress: d.ip_address || '',
-      serialNumber: d.serial_number || '',
-      isActive: !(d.is_active === false || d.is_active === 0 || d.is_active === '0'),
-    }));
+    return (data || []).map((d: any) => {
+      let gateConfig = d.gate_config ?? {};
+      if (typeof gateConfig === 'string') {
+        try { gateConfig = JSON.parse(gateConfig); } catch { gateConfig = {}; }
+      }
+      if (!gateConfig || typeof gateConfig !== 'object' || Array.isArray(gateConfig)) gateConfig = {};
+      let capabilities = d.capabilities ?? undefined;
+      if (typeof capabilities === 'string') {
+        try {
+          const parsed = JSON.parse(capabilities);
+          if (Array.isArray(parsed)) capabilities = parsed;
+        } catch { /* mantém string */ }
+      }
+      return {
+        id: d.id,
+        name: d.name,
+        type: d.type as any,
+        location: d.location,
+        status: d.status as any,
+        lastSync: d.last_sync,
+        ipAddress: d.ip_address || '',
+        serialNumber: d.serial_number || '',
+        isActive: !(d.is_active === false || d.is_active === 0 || d.is_active === '0'),
+        protocol: d.protocol || 'controlid_push',
+        brand: d.brand || (d.protocol === 'generic_webhook' ? 'generic' : 'controlid'),
+        webhookToken: d.webhook_token || '',
+        gateConfig,
+        capabilities,
+      };
+    });
   },
 
   async saveDevice(device: Device): Promise<boolean> {
     const isNew = device.id.startsWith('dev_');
-    
-    const deviceData = {
+    const protocol = device.protocol || 'controlid_push';
+    const deviceData: Record<string, unknown> = {
       name: device.name,
       type: device.type,
       location: device.location,
@@ -711,7 +730,13 @@ export const supabaseStorage = {
       ip_address: device.ipAddress || null,
       serial_number: device.serialNumber || null,
       is_active: device.isActive ?? true,
+      protocol,
+      brand: device.brand || (protocol === 'controlid_push' ? 'controlid' : 'generic'),
+      gate_config: device.gateConfig || {},
     };
+    // Só envia o token quando conhecido: em dispositivo novo o servidor gera.
+    if (device.webhookToken) deviceData.webhook_token = device.webhookToken;
+    if (device.capabilities !== undefined) deviceData.capabilities = device.capabilities;
 
     if (isNew) {
       const { error } = await supabase

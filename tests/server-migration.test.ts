@@ -89,6 +89,19 @@ describe('migracao de banco legado', () => {
           visitor_type TEXT,
           provider_resident_id TEXT
         );
+        CREATE TABLE devices (
+          id TEXT PRIMARY KEY,
+          created_at TEXT,
+          ip_address TEXT,
+          last_sync TEXT,
+          location TEXT NOT NULL,
+          name TEXT NOT NULL,
+          serial_number TEXT,
+          status TEXT,
+          type TEXT
+        );
+        INSERT INTO devices (id, name, type, location, status, ip_address, serial_number)
+        VALUES ('legacy-dev', 'Leitor Legado', 'facial_recognition', 'Portaria', 'online', '192.168.0.9', 'LEG-1');
       \`);
     `);
 
@@ -127,6 +140,25 @@ describe('migracao de banco legado', () => {
           "console.log(JSON.stringify(db.prepare(\"SELECT name FROM sqlite_master WHERE type='index' AND name='idx_access_entries_visitor_doc_norm'\").get() || null));",
         );
         expect(JSON.parse(idx)).toBeTruthy();
+
+        // Migração multi-marca: dispositivo legado vira Control iD PUSH com
+        // token individual gerado, marca preenchida e colunas de relé/capacidades.
+        const deviceCols = runSqliteScript(
+          dbPath,
+          "console.log(JSON.stringify(db.prepare('PRAGMA table_info(devices)').all().map(c => c.name)));",
+        );
+        const deviceColumnNames = JSON.parse(deviceCols) as string[];
+        for (const col of ['protocol', 'brand', 'webhook_token', 'gate_config', 'capabilities']) {
+          expect(deviceColumnNames).toContain(col);
+        }
+        const legacyDevice = JSON.parse(runSqliteScript(
+          dbPath,
+          "console.log(JSON.stringify(db.prepare(\"SELECT protocol, brand, webhook_token FROM devices WHERE id = 'legacy-dev'\").get()));",
+        ));
+        expect(legacyDevice.protocol).toBe('controlid_push');
+        expect(legacyDevice.brand).toBe('controlid');
+        expect(legacyDevice.webhook_token).toBeTruthy();
+        expect(String(legacyDevice.webhook_token).length).toBeGreaterThanOrEqual(24);
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
